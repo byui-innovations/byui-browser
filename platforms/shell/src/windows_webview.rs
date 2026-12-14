@@ -69,6 +69,13 @@ impl NativeWebView {
                     );
                     Ok(())
                 })?;
+                let same_tab_webview = webview.clone();
+                webview.add_new_window_requested(move |_, args| {
+                    log::debug!("WebView2 requested a new window: {}", args.get_uri()?);
+                    args.put_new_window(same_tab_webview.clone())?;
+                    args.put_handled(true)?;
+                    Ok(())
+                })?;
                 let url = controller_state.borrow().pending_url.clone();
                 webview.navigate(&url)?;
                 let mut state = controller_state.borrow_mut();
