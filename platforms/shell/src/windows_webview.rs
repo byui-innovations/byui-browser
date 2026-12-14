@@ -50,6 +50,25 @@ impl NativeWebView {
                 controller.put_bounds(controller_state.borrow().bounds)?;
                 controller.put_is_visible(true)?;
                 let webview = controller.get_webview()?;
+                webview.add_navigation_starting(|_, args| {
+                    log::debug!("WebView2 navigation starting: {}", args.get_uri()?);
+                    Ok(())
+                })?;
+                webview.add_navigation_completed(|_, args| {
+                    log::debug!(
+                        "WebView2 navigation completed: success={} error={:?}",
+                        args.get_is_success()?,
+                        args.get_web_error_status()?
+                    );
+                    Ok(())
+                })?;
+                webview.add_process_failed(|_, args| {
+                    log::error!(
+                        "WebView2 process failed: {:?}",
+                        args.get_process_failed_kind()?
+                    );
+                    Ok(())
+                })?;
                 let url = controller_state.borrow().pending_url.clone();
                 webview.navigate(&url)?;
                 let mut state = controller_state.borrow_mut();
