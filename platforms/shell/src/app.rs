@@ -743,7 +743,10 @@ impl App {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        self.native_webview = crate::windows_webview::NativeWebView::new(window, &self.tab.address);
+        let address = browser::normalize_address(&self.tab.address)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| self.tab.address.clone());
+        self.native_webview = crate::windows_webview::NativeWebView::new(window, &address);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1765,31 +1768,41 @@ impl App {
         initiating_document: Option<net::Url>,
     ) {
         #[cfg(target_os = "windows")]
+        let native_address = browser::normalize_address(address)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| address.to_owned());
+
+        #[cfg(target_os = "windows")]
         if self.native_webview.is_none()
             && address != "byui://welcome"
             && let Some(window) = self.window.as_ref()
         {
             // The welcome page uses the shared renderer. Create the native
             // page host lazily when the first real web address is requested.
-            self.native_webview = crate::windows_webview::NativeWebView::new(window, address);
+            self.native_webview =
+                crate::windows_webview::NativeWebView::new(window, &native_address);
         }
 
         #[cfg(target_os = "windows")]
         if let Some(native_webview) = &self.native_webview
             && address != "byui://welcome"
         {
-            native_webview.navigate(address);
-            self.tab.address = address.to_owned();
+            native_webview.navigate(&native_address);
+            self.tab.address = native_address.clone();
             self.tab.address_before_edit = self.tab.address.clone();
             self.tab.chrome.address_caret = self.tab.address.len();
             match behavior {
-                NavigationBehavior::Replace => self.tab.browser_state.replace_current(address),
+                NavigationBehavior::Replace => {
+                    self.tab.browser_state.replace_current(&native_address)
+                }
                 NavigationBehavior::History => {}
                 NavigationBehavior::Auto
                 | NavigationBehavior::Reload
-                | NavigationBehavior::NewTab { .. } => self.tab.browser_state.record_visit(address),
+                | NavigationBehavior::NewTab { .. } => {
+                    self.tab.browser_state.record_visit(&native_address)
+                }
             }
-            self.tabs.update_url(self.tab.id, address);
+            self.tabs.update_url(self.tab.id, &native_address);
             self.redraw();
             return;
         }
