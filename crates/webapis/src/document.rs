@@ -475,7 +475,10 @@ pub(crate) fn register_shared_document(
     crate::document_properties::register_image_constructor(realm, &shared_document)?;
     crate::event_constructors::register(realm)?;
     crate::abort::register(realm)?;
+    crate::message_channel::register(realm)?;
     crate::observers::register(realm, &shared_document)?;
+    crate::web_animations::register(realm, &document_object)?;
+    crate::dom_parser::register(realm, &shared_document)?;
     let document_value = Value::Object(document_object.clone());
     let window_object = match realm.registered_global_value("window") {
         Some(Value::Object(window)) => window,
@@ -622,6 +625,9 @@ pub(crate) fn register_shared_document(
     );
     if let Some(get_selection) = window_object.get("getSelection") {
         realm.register_global_value("getSelection", get_selection)?;
+    }
+    if let Some(fonts) = crate::window_misc::new_font_face_set(realm) {
+        document_object.set_read_only("fonts", fonts);
     }
     window_object.set_read_only("document", document_value.clone());
     realm.register_global_value("document", document_value)?;
@@ -896,6 +902,8 @@ pub struct Document {
     pub(crate) source_document: Option<HTMLDocument>,
     pub(crate) event_target: Arc<Mutex<EventTarget>>,
     pub(crate) event_targets: Arc<Mutex<HashMap<usize, EventTargetRef>>>,
+    /// Forms currently validating or dispatching a submit event.
+    pub(crate) firing_submit_events: HashSet<NodeID>,
     custom_element_nodes: HashSet<NodeID>,
     script_elements: HashMap<NodeID, Object>,
     /// Current values and dirty flags for input elements whose value differs
@@ -905,6 +913,8 @@ pub struct Document {
     input_selections: HashMap<NodeID, InputSelectionState>,
     /// Non-empty custom validity messages set on input elements.
     input_custom_validity: HashMap<NodeID, String>,
+    /// Per-element scroll offsets set via `scrollTop`/`scrollLeft`.
+    pub(crate) scroll_offsets: HashMap<(NodeID, crate::scroll::ScrollAxis), f64>,
     /// Live selectedness and dirtiness for option elements.
     option_selection: HashMap<NodeID, OptionSelectionState>,
     /// The element last passed to `Element.focus()`, retained until another
@@ -994,6 +1004,14 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Borrows the current script-assigned value of a dirty input, if present.
+    pub(crate) fn dirty_input_value(&self, node: NodeID) -> Option<&str> {
+        self.input_values
+            .get(&node)
+            .filter(|state| state.dirty)
+            .map(|state| state.value.as_str())
+    }
+
     /// An empty document.
     pub fn new() -> Self {
         Self {
@@ -1001,11 +1019,13 @@ impl Document {
             source_document: Some(HTMLDocument::new()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,
@@ -1078,11 +1098,13 @@ impl Document {
             source_document: Some(document.clone()),
             event_target: Arc::default(),
             event_targets: Arc::default(),
+            firing_submit_events: HashSet::new(),
             custom_element_nodes: HashSet::new(),
             script_elements: HashMap::new(),
             input_values: HashMap::new(),
             input_selections: HashMap::new(),
             input_custom_validity: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             option_selection: HashMap::new(),
             focused: None,
             allow_inline_style_elements: true,

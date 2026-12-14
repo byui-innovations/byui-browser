@@ -3,10 +3,13 @@
 //! Selector matching lives in [`crate::matching`]; the rule hash that limits
 //! which rules an element is tested against lives in [`crate::rule_index`].
 
-use crate::animation::{ElementContext, KeyframesRegistry, apply_animations};
+use crate::animation::{Animation, ElementContext, KeyframesRegistry, apply_animations};
+use crate::animation_timeline::AnimationRegistry;
 use crate::computed::{ComputedStyles, PseudoElement};
+use crate::container::{self, ContainerQuery, ContainerSizes};
 use crate::matching::{ElementTree, SelectorState, attribute};
 use crate::parser::parse_declarations;
+use crate::registered::PropertyRegistry;
 use crate::rule_index::{CompiledDeclaration, CompiledSheet, RuleIndex, compile_declarations};
 use crate::stylesheet::{
     AtRule, Declaration, Dom, Rule, Selector, Specificity, StyleContext, Stylesheet,
@@ -80,6 +83,114 @@ pub(crate) struct CascadeStats {
     pub(crate) selectors_matched: usize,
     /// Longhand declarations that competed in the cascade.
     pub(crate) declarations_applied: usize,
+}
+
+/// Prepared author CSS for repeated styling in one media environment.
+///
+/// Owns compiled selectors, declarations, and keyframes. Construct a new value
+/// when stylesheets or the viewport/media context change. DOM, interaction
+/// state, and animation time may change freely between calls to `style`.
+#[derive(Debug)]
+pub struct PreparedStyles {
+    index: RuleIndex,
+    keyframes: KeyframesRegistry,
+    registry: PropertyRegistry,
+    /// The `@container` query sets that tagged rules refer to.
+    containers: Vec<Vec<ContainerQuery>>,
+    context: StyleContext,
+}
+
+impl PreparedStyles {
+    /// Compiles a snapshot of `stylesheets` for `context` (CSS-pixel viewport).
+    pub fn new(stylesheets: &[Stylesheet], context: StyleContext) -> Self {
+        let mut index = RuleIndex::default();
+        index.add_sheet(
+            user_agent_compiled(),
+            0,
+            USER_AGENT_NORMAL,
+            USER_AGENT_IMPORTANT,
+        );
+        let mut containers = Vec::new();
+        for (position, sheet) in stylesheets.iter().enumerate() {
+            let (expanded, tags) = expand_stylesheet(sheet, context, &mut containers);
+            let compiled = CompiledSheet::compile_tagged(&expanded, &tags);
+            index.add_sheet(&compiled, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
+        }
+        Self {
+            index,
+            keyframes: KeyframesRegistry::new(stylesheets),
+            registry: PropertyRegistry::new(stylesheets),
+            containers,
+            context,
+        }
+    }
+
+    /// Computes fresh styles using cached CSS and current DOM/state/time.
+    ///
+    /// `time` is elapsed time since the document animation timeline began.
+    pub fn style(&self, dom: &Dom, state: SelectorState, time: Duration) -> ComputedStyles {
+        style_prepared(dom, self, state, time, None, &ContainerSizes::default()).0
+    }
+
+    /// Whether any author sheet has an `@container` rule, so that
+    /// [`Self::style_with_containers`] can differ from [`Self::style`].
+    pub fn has_container_queries(&self) -> bool {
+        !self.containers.is_empty()
+    }
+
+    /// Like [`Self::style`], additionally applying `@container` rules whose
+    /// queries hold for the nearest matching container ancestor in `sizes`
+    /// (see the [`crate::container`] docs for the resulting
+    /// style, layout, restyle loop and its limits). With empty `sizes`, no
+    /// container rule applies.
+    pub fn style_with_containers(
+        &self,
+        dom: &Dom,
+        state: SelectorState,
+        time: Duration,
+        sizes: &ContainerSizes,
+    ) -> ComputedStyles {
+        style_prepared(dom, self, state, time, None, sizes).0
+    }
+
+    /// Computes fresh styles like [`Self::style`], sampling each animation
+    /// from its own start time in `animations` and holding paused ones.
+    ///
+    /// Afterwards call [`AnimationRegistry::update`] with the result and the
+    /// same `time` to record new animations and collect their events.
+    pub fn style_with_animations(
+        &self,
+        dom: &Dom,
+        state: SelectorState,
+        time: Duration,
+        animations: &AnimationRegistry,
+    ) -> ComputedStyles {
+        style_prepared(
+            dom,
+            self,
+            state,
+            time,
+            Some(animations),
+            &ContainerSizes::default(),
+        )
+        .0
+    }
+
+    /// Combines [`Self::style_with_animations`] and
+    /// [`Self::style_with_containers`]: samples animations from their own
+    /// start times in `animations` and applies `@container` rules against
+    /// the laid-out container `sizes`. Used for the restyle pass after the
+    /// first layout, so container queries do not reset animation timing.
+    pub fn style_with_animations_and_containers(
+        &self,
+        dom: &Dom,
+        state: SelectorState,
+        time: Duration,
+        animations: &AnimationRegistry,
+        sizes: &ContainerSizes,
+    ) -> ComputedStyles {
+        style_prepared(dom, self, state, time, Some(animations), sizes).0
+    }
 }
 
 /// Applies the bundled user-agent stylesheet, author stylesheets, inline
@@ -221,31 +332,42 @@ fn style_document_with_stats_context(
         }
     }
 
-    let author_sheets: Vec<CompiledSheet> = stylesheets
-        .iter()
-        .map(|sheet| expand_stylesheet(sheet, context))
-        .map(|sheet| CompiledSheet::compile(&sheet))
-        .collect();
-    let mut index = RuleIndex::default();
-    index.add_sheet(
-        user_agent_compiled(),
-        0,
-        USER_AGENT_NORMAL,
-        USER_AGENT_IMPORTANT,
-    );
-    for (position, sheet) in author_sheets.iter().enumerate() {
-        index.add_sheet(sheet, position + 1, AUTHOR_NORMAL, AUTHOR_IMPORTANT);
-    }
-    let keyframes = KeyframesRegistry::new(stylesheets);
+    let prepared = PreparedStyles::new(stylesheets, context);
+    style_prepared(
+        dom,
+        &prepared,
+        state,
+        time,
+        None,
+        &ContainerSizes::default(),
+    )
+}
+
+fn style_prepared(
+    dom: &Dom,
+    prepared: &PreparedStyles,
+    state: SelectorState,
+    time: Duration,
+    timeline: Option<&AnimationRegistry>,
+    sizes: &ContainerSizes,
+) -> (ComputedStyles, CascadeStats) {
+    let context = prepared.context;
+    let index = &prepared.index;
+    let keyframes = &prepared.keyframes;
+    let registry = &prepared.registry;
     let time = time.as_secs_f64();
     let tree = ElementTree::new(dom, state);
     let initial_color = initial_color_value();
     let run = CascadeRun {
         dom,
-        index: &index,
+        index,
         tree: &tree,
-        keyframes: &keyframes,
+        keyframes,
+        registry,
+        containers: &prepared.containers,
+        sizes,
         time,
+        timeline,
         context,
         initial_color: &initial_color,
     };
@@ -304,6 +426,7 @@ fn style_document_with_stats_context(
         ..CascadeStats::default()
     };
     let mut running_animations = 0;
+    let mut animations: Vec<(NodeID, Vec<Animation>)> = Vec::new();
     let mut computed: Vec<(NodeID, Vec<Declaration>)> = Vec::new();
     let mut pseudo: Vec<((NodeID, PseudoElement), Vec<Declaration>)> = Vec::new();
     for (node_index, element) in styled.into_iter().enumerate() {
@@ -315,6 +438,9 @@ fn style_document_with_stats_context(
         stats.selectors_matched += element.selectors_matched;
         stats.declarations_applied += element.declarations_applied;
         running_animations += element.running_animations;
+        if !element.animations.is_empty() {
+            animations.push((NodeID::new(node_index), element.animations));
+        }
         for (which, declarations) in element.pseudo {
             pseudo.push(((NodeID::new(node_index), which), declarations));
         }
@@ -329,20 +455,24 @@ fn style_document_with_stats_context(
         stats.selectors_matched,
         stats.declarations_applied
     );
-    (
-        ComputedStyles::new(computed, pseudo, running_animations),
-        stats,
-    )
+    let mut styles = ComputedStyles::new(computed, pseudo, running_animations);
+    styles.animations = animations;
+    (styles, stats)
 }
 
 /// What every element of one cascade run is styled against.
 struct CascadeRun<'a> {
     dom: &'a Dom,
-    index: &'a RuleIndex<'a>,
+    index: &'a RuleIndex,
     tree: &'a ElementTree<'a>,
     keyframes: &'a KeyframesRegistry,
+    registry: &'a PropertyRegistry,
+    containers: &'a [Vec<ContainerQuery>],
+    sizes: &'a ContainerSizes,
     /// Seconds since the origin of the document timeline.
     time: f64,
+    /// Per-element animation state, when the caller keeps any.
+    timeline: Option<&'a AnimationRegistry>,
     context: StyleContext,
     initial_color: &'a str,
 }
@@ -358,6 +488,8 @@ struct StyledElement {
     pseudo: Vec<(PseudoElement, Vec<Declaration>)>,
     /// Animations on this element that were delayed or playing.
     running_animations: usize,
+    /// Keyframe animations running on this element.
+    animations: Vec<Animation>,
     selectors_checked: usize,
     selectors_matched: usize,
     declarations_applied: usize,
@@ -382,6 +514,7 @@ impl CascadeRun<'_> {
         };
         let mut stats = CascadeStats::default();
         let mut running_animations = 0;
+        let mut animations = Vec::new();
 
         // Inline declarations must outlive `cascaded`, which borrows them.
         let inline: Vec<CompiledDeclaration> = match attribute(element, "style") {
@@ -425,6 +558,16 @@ impl CascadeRun<'_> {
             let indexed = &self.index.rules[candidate as usize];
             stats.selectors_checked += 1;
             if !self.tree.matches(&indexed.rule.selector, node_index) {
+                continue;
+            }
+            if let Some(scope) = indexed.rule.container
+                && !container::queries_hold(
+                    &self.containers[scope],
+                    self.dom,
+                    node_index,
+                    self.sizes,
+                )
+            {
                 continue;
             }
             stats.selectors_matched += 1;
@@ -490,6 +633,29 @@ impl CascadeRun<'_> {
             .filter(|(_, (priority, _))| priority.level >= AUTHOR_IMPORTANT)
             .map(|(property, _)| *property)
             .collect();
+        // Registered custom properties (@property): non-inheriting ones are
+        // hidden from the parent and unset ones take their initial value.
+        let registered_parent = self.registry.inheritable_parent(parent);
+        let parent = registered_parent.as_deref();
+        let defaults: Vec<(&str, &str)> = self
+            .registry
+            .defaults(parent.is_some(), |name| cascaded.contains_key(name))
+            .collect();
+        for (name, initial) in defaults {
+            cascaded.insert(
+                name,
+                (
+                    CascadePriority {
+                        level: 0,
+                        specificity: Specificity(0, 0, 0),
+                        sheet: 0,
+                        rule: 0,
+                        declaration: 0,
+                    },
+                    initial,
+                ),
+            );
+        }
         let parent_declarations = parent;
         let root_size = root_font_size.unwrap_or(values::MEDIUM_FONT_SIZE);
         let (mut declarations, font_size) = compute(
@@ -499,7 +665,7 @@ impl CascadeRun<'_> {
             root_size,
             self.context,
             |properties, parent_font_size| {
-                running_animations += apply_animations(
+                let applied = apply_animations(
                     self.keyframes,
                     properties,
                     self.time,
@@ -510,10 +676,14 @@ impl CascadeRun<'_> {
                         // root's animations uses the parent size, as for `em`.
                         root_font_size: root_font_size.unwrap_or(parent_font_size),
                         important: &important,
+                        timeline: self.timeline.map(|timeline| (timeline, node_index)),
                     },
                 );
+                running_animations += applied.running;
+                animations = applied.observed;
             },
         );
+        self.registry.validate(&mut declarations);
         if !author_styled.is_empty() {
             declarations.push(Declaration {
                 property: AUTHOR_STYLED_PROPERTY.to_owned(),
@@ -547,6 +717,7 @@ impl CascadeRun<'_> {
             font_size,
             pseudo,
             running_animations,
+            animations,
             selectors_checked: stats.selectors_checked,
             selectors_matched: stats.selectors_matched,
             declarations_applied: stats.declarations_applied,
@@ -554,59 +725,108 @@ impl CascadeRun<'_> {
     }
 }
 
-fn expand_stylesheet(sheet: &Stylesheet, context: StyleContext) -> Stylesheet {
-    let mut expanded = Stylesheet {
-        source: sheet.source.clone(),
+/// Rules of one style sheet after nesting and conditional groups are
+/// flattened, with the container-query scope of each rule.
+struct Expanded<'a> {
+    rules: Vec<Rule>,
+    /// For each of `rules`, the index in `conditions` of the `@container`
+    /// queries that must hold for it, if it sits inside any.
+    tags: Vec<Option<usize>>,
+    /// Container query sets shared by every sheet of a [`PreparedStyles`].
+    conditions: &'a mut Vec<Vec<ContainerQuery>>,
+}
+
+impl Expanded<'_> {
+    /// The scope inside `scope` of an `@container` rule with `prelude`.
+    fn enter_container(&mut self, scope: Option<usize>, prelude: &str) -> Option<usize> {
+        let mut queries = scope.map_or_else(Vec::new, |scope| self.conditions[scope].clone());
+        queries.push(ContainerQuery::parse(prelude));
+        self.conditions.push(queries);
+        Some(self.conditions.len() - 1)
+    }
+}
+
+fn expand_stylesheet(
+    sheet: &Stylesheet,
+    context: StyleContext,
+    conditions: &mut Vec<Vec<ContainerQuery>>,
+) -> (Stylesheet, Vec<Option<usize>>) {
+    let mut out = Expanded {
         rules: Vec::new(),
+        tags: Vec::new(),
+        conditions,
+    };
+    for rule in &sheet.rules {
+        expand_rule(rule, None, &mut out, None, context);
+    }
+    for at_rule in &sheet.at_rules {
+        expand_nested_at_rule(at_rule, None, &mut out, None, context);
+    }
+    let expanded = Stylesheet {
+        source: sheet.source.clone(),
+        rules: out.rules,
         at_rules: Vec::new(),
         errors: sheet.errors.clone(),
     };
-    for rule in &sheet.rules {
-        expand_rule(rule, None, &mut expanded.rules, context);
+    (expanded, out.tags)
+}
+
+/// Expands `at_rule` into `out` if it applies: `@media` and similar group
+/// rules directly, `@container` with a new container-query scope.
+fn expand_nested_at_rule(
+    at_rule: &AtRule,
+    parent: Option<&str>,
+    out: &mut Expanded,
+    scope: Option<usize>,
+    context: StyleContext,
+) {
+    if at_rule.name == "container" {
+        let scope = out.enter_container(scope, &at_rule.prelude);
+        expand_at_rule(at_rule, parent, out, scope, context);
+    } else if at_rule_applies(at_rule, context) {
+        expand_at_rule(at_rule, parent, out, scope, context);
     }
-    for at_rule in &sheet.at_rules {
-        if at_rule_applies(at_rule, context) {
-            expand_at_rule(at_rule, None, &mut expanded.rules, context);
-        }
-    }
-    expanded
 }
 
 fn expand_at_rule(
     at_rule: &AtRule,
     parent: Option<&str>,
-    output: &mut Vec<Rule>,
+    out: &mut Expanded,
+    scope: Option<usize>,
     context: StyleContext,
 ) {
     for rule in &at_rule.rules {
-        expand_rule(rule, parent, output, context);
+        expand_rule(rule, parent, out, scope, context);
     }
     for nested in &at_rule.at_rules {
-        if at_rule_applies(nested, context) {
-            expand_at_rule(nested, parent, output, context);
-        }
+        expand_nested_at_rule(nested, parent, out, scope, context);
     }
 }
 
-fn expand_rule(rule: &Rule, parent: Option<&str>, output: &mut Vec<Rule>, context: StyleContext) {
+fn expand_rule(
+    rule: &Rule,
+    parent: Option<&str>,
+    out: &mut Expanded,
+    scope: Option<usize>,
+    context: StyleContext,
+) {
     let selector = match parent {
         Some(parent) if rule.selector.0.contains('&') => rule.selector.0.replace('&', parent),
         Some(parent) => format!("{parent} {}", rule.selector.0.trim()),
         None => rule.selector.0.trim().to_owned(),
     };
-    output.push(Rule {
+    out.rules.push(Rule {
         selector: Selector(selector.clone()),
         declarations: rule.declarations.clone(),
         nested_rules: Vec::new(),
         nested_at_rules: Vec::new(),
     });
+    out.tags.push(scope);
     for child in &rule.nested_rules {
-        expand_rule(child, Some(&selector), output, context);
+        expand_rule(child, Some(&selector), out, scope, context);
     }
     for at_rule in &rule.nested_at_rules {
-        if at_rule_applies(at_rule, context) {
-            expand_at_rule(at_rule, Some(&selector), output, context);
-        }
+        expand_nested_at_rule(at_rule, Some(&selector), out, scope, context);
     }
 }
 
@@ -1132,6 +1352,15 @@ fn resolve_computed_values(properties: &mut BTreeMap<String, String>) {
         {
             value = resolved;
         }
+        if !property.starts_with("--") && value.to_ascii_lowercase().contains("color-mix(") {
+            // `currentcolor` inside color-mix() is this element's own color;
+            // the `color` property itself has no earlier value to use.
+            let current = (property != "color")
+                .then(|| properties.get("color"))
+                .flatten()
+                .map(|color| crate::resolve_color_functions(color, None));
+            value = crate::resolve_color_functions(&value, current.as_deref());
+        }
         properties.insert(property, value);
     }
 }
@@ -1276,6 +1505,8 @@ pub(crate) fn is_inherited_property(property: &str) -> bool {
             | "visibility"
             | "white-space"
             | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
             | "direction"
             | "writing-mode"
             | "cursor"

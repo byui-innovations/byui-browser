@@ -616,7 +616,7 @@ fn structured_clone_value(value: &Value, memory: &mut Vec<(Object, Object)>) -> 
     }
 }
 
-fn structured_clone(value: &Value, options: Option<&Value>) -> JsResult<Value> {
+pub(crate) fn structured_clone(value: &Value, options: Option<&Value>) -> JsResult<Value> {
     if let Some(Value::Object(options) | Value::Array(options)) = options
         && let Some(transfer) = options.get_property("transfer")?
     {
@@ -756,6 +756,7 @@ fn message_origin(window: &Object) -> String {
 
 fn invoke_message(window: &Object, event_target: &EventTargetRef, data: Value, origin: String) {
     let event = event_object("message".into(), false, false);
+    crate::event_interfaces::set_interface(&event, "MessageEvent");
     event.set("data", data);
     event.set("origin", Value::String(origin));
     event.set("source", Value::Object(window.clone()));
@@ -1105,7 +1106,11 @@ fn register_window_object(
     crate::url::register(realm, true, true)?;
     crate::headers::register(realm, &window)?;
     crate::blob::register(realm)?;
-    crate::response::register(realm, &window)?;
+    crate::form_data::register(realm)?;
+    crate::file_reader::register(realm, &window)?;
+    crate::geometry::register(realm)?;
+    crate::image_bitmap::register(realm)?;
+    crate::response::register(realm, &window, &location)?;
     if let Some(console) = realm.registered_global_value("console") {
         window.set_read_only("console", console);
     }
@@ -2404,6 +2409,7 @@ fn register_window_object(
     window.set_method(
         "dispatchEvent",
         Arc::new(move |arguments| {
+            crate::event::prepare_script_dispatch(arguments)?;
             dispatch_event_target(&dispatch_window_event_target, &dispatch_window, arguments)
         }),
     );
@@ -3026,6 +3032,7 @@ fn register_window_object(
     if let Some(Value::Object(navigator)) = window.get("navigator") {
         crate::window_extras::install(realm, &window, &navigator)?;
     }
+    crate::window_misc::install(realm)?;
     Ok(window)
 }
 

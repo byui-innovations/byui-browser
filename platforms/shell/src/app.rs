@@ -42,7 +42,7 @@ use devtools::performance::{EventCategory, PerformanceLog, TimelineEvent};
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// Farthest, in logical pixels, a second click may land from the first and
-/// still count as a double-click in the Storage table.
+/// still count as a double-click in the Storage table or the address field.
 const DOUBLE_CLICK_SLOP: f64 = 4.0;
 
 /// Which DevTools view an input event belongs to: the dock inside the
@@ -133,6 +133,9 @@ struct AddressPress {
     was_focused: bool,
     /// Whether the pointer has moved the caret away from where it went down.
     dragged: bool,
+    /// Whether this press was the second click of a double-click, which
+    /// selects the whole address and ignores any drag until release.
+    double: bool,
 }
 
 /// How a native shell wants its window set up.
@@ -214,6 +217,9 @@ struct App {
     frame: Vec<u32>,
     frame_key: Option<(u32, u32, u64, bool)>,
     last_toolbar_click: Option<Instant>,
+    /// Time and pointer position of the last press in the address field, to
+    /// recognize a double-click that selects the whole address.
+    last_address_click: Option<(Instant, (f64, f64))>,
     /// Time and position of the last Storage-tab click, to recognize a
     /// double-click that edits a row.
     last_storage_click: Option<(Instant, (f64, f64))>,
@@ -441,6 +447,7 @@ impl App {
             frame: Vec::new(),
             frame_key: None,
             last_toolbar_click: None,
+            last_address_click: None,
             last_storage_click: None,
             last_elements_click: None,
             runtime,
@@ -569,6 +576,7 @@ impl App {
         self.tab.chrome.hovered = None;
         self.tab.chrome.pressed = None;
         self.last_toolbar_click = None;
+        self.last_address_click = None;
         self.last_elements_click = None;
         self.address_press = None;
         self.devtools_cursor = None;
@@ -1284,58 +1292,15 @@ impl App {
         self.tab.chrome.can_go_forward = self.tab.browser_state.can_go_forward();
     }
 
-    fn request_devtools(&self) {
+    fn request_devtools(&mut self) {
         if let Some(proxy) = &self.proxy {
             let _ = proxy.send_event(UserEvent::OpenDevtools {
                 tab: self.tab.id,
                 document: self.tab.document_id,
             });
+        } else {
+            self.toggle_elements();
         }
-    }
-
-    fn open_devtools_window(&mut self, event_loop: &ActiveEventLoop) {
-        self.ensure_devtools_panel();
-        if let Some(window) = &self.devtools_window {
-            window.request_redraw();
-            return;
-        }
-        let attributes = Window::default_attributes()
-            .with_title("BYUI Browser DevTools")
-            .with_inner_size(LogicalSize::new(900.0, 620.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 360.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
-            Err(error) => {
-                log::error!("failed to create DevTools window: {error}");
-                return;
-            }
-        };
-        let context = softbuffer::Context::new(window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools drawing context: {error}");
-            panic!("failed to create DevTools drawing context: {error}");
-        });
-        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap_or_else(|error| {
-            log::error!("failed to create DevTools window surface: {error}");
-            panic!("failed to create DevTools window surface: {error}");
-        });
-        let live_html = self.tab.page_events.snapshot_html();
-        let html = live_html
-            .as_deref()
-            .filter(|html| !html.is_empty())
-            .or_else(|| self.tab.loaded_page.as_ref().map(|page| page.html.as_str()));
-        let mut panel = ElementsPanel::new(html);
-        sync_devtools_panel(
-            &mut panel,
-            &self.tab.network_log,
-            &self.tab.console,
-            &self.tab.performance,
-        );
-        self.tab.devtools_panel = Some(panel);
-        self.devtools_cursor = None;
-        self.devtools_surface = Some(surface);
-        self.devtools_window = Some(window.clone());
-        log::info!("DevTools window opened");
-        window.request_redraw();
     }
 
     fn close_devtools_window(&mut self) {
@@ -2479,7 +2444,15 @@ impl App {
     /// Starts a press in the address field at byte `offset`: focuses the
     /// field and puts the caret there, ready for a drag to extend the
     /// selection.
+    #[cfg(test)]
     fn press_address_at(&mut self, offset: usize) {
+        self.press_address(offset, false);
+    }
+
+    /// Starts a press in the address field. A `double` press (the second
+    /// click of a double-click) selects the whole address; otherwise it
+    /// focuses the field and puts the caret at `offset`, ready for a drag.
+    fn press_address(&mut self, offset: usize, double: bool) {
         let was_focused = self.tab.chrome.address_focused;
         if !was_focused {
             if let Some(find) = &mut self.tab.find {
@@ -2494,7 +2467,11 @@ impl App {
         self.address_press = Some(AddressPress {
             was_focused,
             dragged: false,
+            double,
         });
+        if double {
+            self.select_all_address();
+        }
         self.redraw();
     }
 
@@ -2504,6 +2481,9 @@ impl App {
         let Some(press) = &mut self.address_press else {
             return;
         };
+        if press.double {
+            return;
+        }
         let offset = toolbar::floor_char_boundary(&self.tab.address, offset);
         if offset == self.tab.chrome.address_caret {
             return;
@@ -2741,6 +2721,14 @@ impl App {
         self.page_press = false;
         self.frame_key = None;
         self.redraw();
+    }
+
+    fn toggle_elements(&mut self) {
+        if self.tab.elements.is_some() {
+            self.close_elements();
+        } else {
+            self.show_elements();
+        }
     }
 
     /// Opens the dock (if needed) on the Compatibility tab and audits the
@@ -3099,6 +3087,10 @@ impl App {
             self.tab.next_animation_frame = None;
             return None;
         };
+        // Events from a layout built this frame fire even if nothing is
+        // left to animate, such as `animationend` of a short animation.
+        let events = layout.take_animation_events();
+        self.tab.page_events.animation_events(events);
         if !layout.is_animating() {
             self.tab.next_animation_frame = None;
             return None;
@@ -3108,6 +3100,9 @@ impl App {
             return Some(due);
         }
         layout.animate(now.saturating_duration_since(clock));
+        self.tab
+            .page_events
+            .animation_events(layout.take_animation_events());
         record_events(&self.tab.performance, layout.take_timeline());
         if let Some(find) = &mut self.tab.find {
             // Highlights follow text that the animation moved.
@@ -4204,7 +4199,23 @@ impl App {
         if let Some(control) = self.tab.chrome.hovered {
             if control == Control::Address {
                 if let Some(offset) = self.address_offset_under_pointer() {
-                    self.press_address_at(offset);
+                    let now = Instant::now();
+                    let double = self.cursor.is_some_and(|(x, y)| {
+                        self.last_address_click
+                            .is_some_and(|(at, (last_x, last_y))| {
+                                now.duration_since(at) < DOUBLE_CLICK
+                                    && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
+                                    && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
+                            })
+                    });
+                    // A third click starts over rather than counting as
+                    // another double-click.
+                    self.last_address_click = if double {
+                        None
+                    } else {
+                        self.cursor.map(|cursor| (now, cursor))
+                    };
+                    self.press_address(offset, double);
                 }
             } else if control != Control::SiteInfo {
                 self.tab.chrome.address_focused = false;
@@ -4849,7 +4860,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::OpenDevtools { tab, document } => {
                 if self
@@ -4857,7 +4868,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .is_some_and(|state| state.document_id == document)
                 {
                     self.switch_tab(tab);
-                    self.open_devtools_window(event_loop);
+                    self.toggle_elements();
                 }
             }
             event => self.handle_user_event(event),
@@ -5896,6 +5907,18 @@ mod tests {
     }
 
     #[test]
+    fn devtools_shortcut_toggles_the_inspector_dock() {
+        let mut app = app();
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        app.key_pressed(&Key::Character("h".into()));
+        assert!(app.tab.elements.is_some());
+
+        app.key_pressed(&Key::Character("h".into()));
+        assert!(app.tab.elements.is_none());
+    }
+
+    #[test]
     fn view_page_source_shows_loaded_html_without_fetching_executing_or_changing_history() {
         let mut app = app();
         let page = browser::Page {
@@ -6496,6 +6519,29 @@ mod tests {
         app.release_address();
         assert_eq!(app.tab.chrome.address_selection(&app.tab.address), None);
         assert_eq!(app.tab.chrome.address_caret, 4);
+    }
+
+    #[test]
+    fn double_clicking_the_focused_address_selects_all_of_it() {
+        let mut app = app();
+        app.ensure_welcome_loaded();
+
+        // Focus the field and place the caret with ordinary clicks.
+        app.press_address_at(4);
+        app.release_address();
+        app.press_address_at(4);
+        app.release_address();
+        assert_eq!(app.tab.chrome.address_selection(&app.tab.address), None);
+
+        // The second click of a double-click selects the whole address,
+        // and a small pointer wobble before release does not shrink it.
+        app.press_address(4, true);
+        app.drag_address_to(6);
+        app.release_address();
+        assert_eq!(
+            app.tab.chrome.address_selection(&app.tab.address),
+            Some((0, app.tab.address.len()))
+        );
     }
 
     #[test]

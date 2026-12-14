@@ -257,6 +257,9 @@ pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
             name,
             Arc::new(move |arguments| {
                 let this = js::runtime::host_this();
+                if name == "dispatchEvent" {
+                    crate::event::prepare_script_dispatch(arguments)?;
+                }
                 if let Value::Object(object) = &this {
                     let target = EVENT_TARGETS
                         .lock()
@@ -2207,7 +2210,7 @@ fn lookup_prefix(source: &HTMLDocument, id: NodeID, namespace: Option<&str>) -> 
 /// Creates a new document object for `source` that shares the interface
 /// prototypes of `original`. Its listeners run with `evaluator`, the
 /// creating realm's, so they see that realm's globals.
-fn new_document(
+pub(crate) fn new_document(
     source: &HTMLDocument,
     original: crate::document::ScriptBindings,
     href: Value,
