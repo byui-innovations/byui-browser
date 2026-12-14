@@ -1746,6 +1746,16 @@ impl App {
         initiating_document: Option<net::Url>,
     ) {
         #[cfg(target_os = "windows")]
+        if self.native_webview.is_none()
+            && address != "byui://welcome"
+            && let Some(window) = self.window.as_ref()
+        {
+            // The welcome page uses the shared renderer. Create the native
+            // page host lazily when the first real web address is requested.
+            self.native_webview = crate::windows_webview::NativeWebView::new(window, address);
+        }
+
+        #[cfg(target_os = "windows")]
         if let Some(native_webview) = &self.native_webview
             && address != "byui://welcome"
         {
