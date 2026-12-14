@@ -603,6 +603,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
+        self.sync_native_webview_to_active_tab();
         self.ensure_welcome_loaded();
         // A fresh tab is for typing an address, as in other browsers.
         self.begin_address_edit();
@@ -621,6 +622,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
+        self.sync_native_webview_to_active_tab();
         self.tab.address = url.to_owned();
         self.tab.address_before_edit = self.tab.address.clone();
         self.tab.title = url.to_owned();
@@ -694,6 +696,7 @@ impl App {
         self.inactive.insert(old.id, old);
         self.reset_tab_interaction();
         self.resize_elements();
+        self.sync_native_webview_to_active_tab();
     }
 
     /// Closes tab `id`. Closing the only remaining tab quits the application
@@ -720,6 +723,7 @@ impl App {
             let next = self.tabs.active().expect("another tab remains open");
             self.tab = self.inactive.remove(&next).expect("neighbor tab state");
             self.reset_tab_interaction();
+            self.sync_native_webview_to_active_tab();
             self.ensure_welcome_loaded();
             self.resize_elements();
         } else {
@@ -729,6 +733,21 @@ impl App {
             self.redraw();
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn sync_native_webview_to_active_tab(&mut self) {
+        self.native_webview = None;
+        if self.tab.address == "byui://welcome" {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        self.native_webview = crate::windows_webview::NativeWebView::new(window, &self.tab.address);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sync_native_webview_to_active_tab(&mut self) {}
 
     /// Handles tab shortcuts with Control (or Command on macOS) held and no
     /// Shift or Alt: `T` opens a tab, `W` closes the active tab, `1`–`8`
