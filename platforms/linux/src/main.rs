@@ -10,6 +10,7 @@
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), winit::error::EventLoopError> {
     browser_shell::run(browser_shell::Platform {
+        initial_url: "byui://welcome",
         // Keep the desktop's own decorations: the window manager (or, on
         // Wayland compositors without server-side decorations, winit's
         // Adwaita-style client-side frame) provides the titlebar, its

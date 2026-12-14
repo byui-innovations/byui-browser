@@ -13,6 +13,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     use winit::platform::macos::WindowAttributesExtMacOS;
 
     browser_shell::run(browser_shell::Platform {
+        initial_url: "byui://welcome",
         // Make the native titlebar transparent and let content extend under
         // it so the tab strip and toolbar span the full window width. The
         // system's traffic lights stay at the top left, centered on the tab

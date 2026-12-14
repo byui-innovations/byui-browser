@@ -47,3 +47,12 @@ fn math_members_are_available_to_page_scripts() {
         "0.7853981633974483,5,0,0,0,0,3,1,1.3370000123977661,-5,2,0,0,0,0.4342944819032518,1.4426950408889634,true"
     );
 }
+
+#[test]
+fn date_is_available_to_page_scripts() {
+    let realm = Realm::new();
+    let result = realm
+        .evaluate_script("Date.now() > 0 && new Date(1234).getTime() === 1234")
+        .unwrap();
+    assert_eq!(result.to_string(), "true");
+}

@@ -1,5 +1,6 @@
-//! Native error constructors (`Error`, `RangeError`, `ReferenceError`,
-//! `URIError`, `SyntaxError`, `TypeError`) and the URI decoding global `decodeURIComponent`.
+//! Native error constructors (`Error`, `EvalError`, `RangeError`,
+//! `ReferenceError`, `URIError`, `SyntaxError`, `TypeError`, `AggregateError`)
+//! and the URI decoding global `decodeURIComponent`.
 //!
 //! Every native error prototype inherits from the shared `Error.prototype`,
 //! so `new RangeError() instanceof Error` holds. Instances own a string
@@ -19,11 +20,13 @@ use crate::{JsError, Value};
 /// The native error kinds this module provides, in installation order.
 const KINDS: &[&str] = &[
     "Error",
+    "EvalError",
     "RangeError",
     "ReferenceError",
     "URIError",
     "SyntaxError",
     "TypeError",
+    "AggregateError",
 ];
 
 /// Installs the native error constructors and `decodeURIComponent`.
@@ -72,12 +75,16 @@ pub(crate) fn kind_prototype(kind: &str) -> Object {
     static URI: OnceLock<Object> = OnceLock::new();
     static SYNTAX: OnceLock<Object> = OnceLock::new();
     static TYPE: OnceLock<Object> = OnceLock::new();
+    static EVAL: OnceLock<Object> = OnceLock::new();
+    static AGGREGATE: OnceLock<Object> = OnceLock::new();
     let slot = match kind {
+        "EvalError" => &EVAL,
         "RangeError" => &RANGE,
         "ReferenceError" => &REFERENCE,
         "URIError" => &URI,
         "SyntaxError" => &SYNTAX,
         "TypeError" => &TYPE,
+        "AggregateError" => &AGGREGATE,
         _ => return error_prototype(),
     };
     slot.get_or_init(|| {
@@ -99,12 +106,16 @@ fn error_constructor(kind: &str) -> Function {
     static URI: OnceLock<Function> = OnceLock::new();
     static SYNTAX: OnceLock<Function> = OnceLock::new();
     static TYPE: OnceLock<Function> = OnceLock::new();
+    static EVAL: OnceLock<Function> = OnceLock::new();
+    static AGGREGATE: OnceLock<Function> = OnceLock::new();
     let slot = match kind {
+        "EvalError" => &EVAL,
         "RangeError" => &RANGE,
         "ReferenceError" => &REFERENCE,
         "URIError" => &URI,
         "SyntaxError" => &SYNTAX,
         "TypeError" => &TYPE,
+        "AggregateError" => &AGGREGATE,
         _ => &ERROR,
     };
     slot.get_or_init(|| build_error_constructor(kind)).clone()

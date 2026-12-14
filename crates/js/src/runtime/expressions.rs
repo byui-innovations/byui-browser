@@ -94,17 +94,17 @@ pub(crate) fn instance_of(value: &Value, constructor: &Value) -> JsResult<bool> 
 
 /// `delete target[key]`, returning the boolean the expression evaluates to.
 ///
-/// Own properties of objects and arrays are removed; deleting an array
+/// Own properties of objects, functions, and arrays are removed; deleting an array
 /// element leaves a hole that reads as `undefined`. Properties that cannot be
 /// deleted (`length`, read-only and host accessor properties) report `false`
 /// and stay. Primitives other than `null` and `undefined` report `true`
 /// without effect, except a string's `length` and indices. `null` and
-/// `undefined` are runtime errors, and so is a function, because functions do
-/// not support property removal.
+/// `undefined` are runtime errors.
 pub(crate) fn delete_property(target: &Value, key: &str) -> JsResult<bool> {
     match target {
         Value::Object(object) => object.delete_own(key),
         Value::Array(array) => Ok(key != "length" && array.delete_own(key)?),
+        Value::Function(function) => function.delete_own(key),
         Value::String(text) => {
             let is_index = key
                 .parse::<usize>()
@@ -112,11 +112,6 @@ pub(crate) fn delete_property(target: &Value, key: &str) -> JsResult<bool> {
             Ok(key != "length" && !is_index)
         }
         Value::Boolean(_) | Value::Number(_) => Ok(true),
-        Value::Function(_) => Err(JsError::with_context(
-            JsErrorCategory::Runtime,
-            format!("Cannot delete property `{key}` of a function"),
-            "delete expression",
-        )),
         Value::Undefined | Value::Null => {
             Err(non_object(target, "delete", key, "delete expression"))
         }

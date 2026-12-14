@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use common::ipc::StorageRequest;
 use js::{Object, Realm, Value};
-use security::permissions::{PermissionKind, PermissionPolicy, PermissionState};
+use security::permissions::{PermissionPolicy, PermissionState};
 use security::{CookieJar, Origin, RendererSecurityContext, SameSite};
 
 use crate::PageSession;
@@ -324,7 +324,7 @@ impl PageStorageContext {
                 .permission_policy
                 .read()
                 .map_err(|_| StorageBridgeError::BackendUnavailable)?
-                .check(&self.origin, PermissionKind::Cookies)
+                .cookie_state(&self.origin)
                 == PermissionState::Granted;
         if granted {
             Ok(())
@@ -486,6 +486,10 @@ mod tests {
     fn cookies_require_permission_and_mutations_remain_origin_scoped() {
         let runtime = BrowserRuntime::in_memory();
         let page = session(&runtime, "");
+        runtime.deny_permission(
+            Origin::new("https", "storage.example", None),
+            PermissionKind::Cookies,
+        );
         assert_eq!(
             page.storage_snapshot(StorageKind::Cookies).availability,
             StorageAvailability::Error(StorageBridgeError::AccessDenied),

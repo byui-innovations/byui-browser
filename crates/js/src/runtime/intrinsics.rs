@@ -19,15 +19,18 @@
 //! records the realm globals it is executing with in a thread-local slot
 //! ([`with_globals`]), so those nested calls still resolve global names.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use super::{Function, GlobalState, Object, non_object};
-use crate::{JsError, JsResult, Value};
+use crate::{JsError, JsErrorCategory, JsResult, Value};
 
 thread_local! {
     static CURRENT_GLOBALS: RefCell<Option<GlobalState>> = const { RefCell::new(None) };
+    static NATIVE_CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
+
+const NATIVE_CALL_DEPTH_LIMIT: usize = 256;
 
 /// The realm globals of the innermost running evaluation on this thread.
 pub(crate) fn current_globals() -> Option<GlobalState> {
@@ -56,13 +59,72 @@ pub(crate) fn call_function(
     this: Value,
     arguments: &[Value],
 ) -> JsResult<Value> {
-    if function.template().is_some() {
-        return crate::Vm::call_function(function.clone(), this, arguments);
+    struct NativeCallGuard;
+    impl Drop for NativeCallGuard {
+        fn drop(&mut self) {
+            NATIVE_CALL_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
     }
-    if let Some(result) = function.call_host(&this, arguments) {
+    let depth = NATIVE_CALL_DEPTH.with(|depth| {
+        let next = depth.get() + 1;
+        depth.set(next);
+        next
+    });
+    let _guard = NativeCallGuard;
+    if depth >= NATIVE_CALL_DEPTH_LIMIT {
+        return Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            "Maximum call stack size exceeded",
+            "native callback depth",
+        ));
+    }
+    // VM calls flatten bound functions before dispatch. Host callbacks can
+    // invoke this helper directly, so do the same iteratively here instead
+    // of following a long bound chain through recursive Rust calls.
+    let mut function = function.clone();
+    let mut this = this;
+    let mut arguments = arguments.to_vec();
+    for _ in 0..1024 {
+        if let Some(bound) = function.bound_parts() {
+            let mut all = bound.arguments.clone();
+            all.extend(arguments);
+            arguments = all;
+            this = bound.this.clone();
+            function = bound.target.clone();
+            continue;
+        }
+        let is_call = function == super::function_call_intrinsic();
+        let is_apply = !is_call && function == super::function_apply_intrinsic();
+        if (is_call || is_apply) && matches!(this, Value::Function(_)) {
+            let Value::Function(target) = std::mem::replace(&mut this, Value::Undefined) else {
+                unreachable!();
+            };
+            let mut rest = arguments.into_iter();
+            this = rest.next().unwrap_or(Value::Undefined);
+            arguments = if is_call {
+                rest.collect()
+            } else {
+                super::apply_argument_list(rest.next().as_ref())?
+            };
+            function = target;
+            continue;
+        }
+        break;
+    }
+    if function.bound_parts().is_some() {
+        return Err(JsError::with_context(
+            JsErrorCategory::Limit,
+            "Maximum call stack size exceeded",
+            "bound function chain",
+        ));
+    }
+    if function.template().is_some() {
+        return crate::Vm::call_function(function, this, &arguments);
+    }
+    if let Some(result) = function.call_host(&this, &arguments) {
         return result;
     }
-    function.call_with_this(this, arguments)
+    function.call_with_this(this, &arguments)
 }
 
 /// A thrown `TypeError` carrying `message`.
@@ -139,7 +201,10 @@ pub(crate) fn effective_prototype(value: &Value) -> Option<Object> {
         Value::Array(array) => array
             .prototype()
             .or_else(|| (!array.has_null_prototype()).then(array_prototype)),
-        Value::Function(_) => Some(function_prototype()),
+        Value::Function(function) => match function.function_prototype() {
+            Some(Value::Object(object) | Value::Array(object)) => Some(object),
+            _ => Some(function_prototype()),
+        },
         Value::String(_) => Some(super::primitives::string_prototype()),
         Value::Number(_) => Some(super::primitives::number_prototype()),
         Value::Boolean(_) => Some(boolean_prototype()),
@@ -181,6 +246,15 @@ fn get_function_property(function: &Function, key: &str, receiver: &Value) -> Js
         "name" => return Ok(Value::String(function.name().to_owned())),
         "length" => return Ok(Value::Number(function.declared_length() as f64)),
         _ => {}
+    }
+    if let Some(prototype) = function.function_prototype() {
+        return match prototype {
+            Value::Function(prototype) => get_function_property(&prototype, key, receiver),
+            Value::Object(prototype) | Value::Array(prototype) => prototype
+                .get_property_with_receiver(key, receiver)
+                .map(|value| value.unwrap_or(Value::Undefined)),
+            _ => Ok(Value::Undefined),
+        };
     }
     if let Some(parent) = function.parent() {
         return get_function_property(parent, key, receiver);

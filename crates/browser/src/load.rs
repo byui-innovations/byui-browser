@@ -606,7 +606,8 @@ where
                     is_stylesheet,
                     attribute(attributes, "href"),
                     attribute(attributes, "disabled").is_some(),
-                ) {
+                ) && !href.trim().is_empty()
+                {
                     let integrity = attribute(attributes, "integrity").map(str::to_owned);
                     let requires_integrity = main.policy.as_ref().is_some_and(|policy| {
                         crate::document_policy::requires_subresource_integrity(
@@ -1341,6 +1342,8 @@ pub fn security_context_for_url_with_policy(
                     && matches!(url.scheme(), "http" | "https"))
             {
                 PermissionState::Granted
+            } else if permission == PermissionKind::Cookies {
+                policy.cookie_state(&origin)
             } else {
                 PermissionState::Denied
             };
@@ -2033,7 +2036,8 @@ mod tests {
             &[
                 (
                     "https://example.com/",
-                    "<link rel=stylesheet href=print.css media=print>\
+                    "<link rel=stylesheet href=\"\" integrity=\"\">\
+                     <link rel=stylesheet href=print.css media=print>\
                      <link rel=stylesheet href=all.css media=ALL>\
                      <link rel=stylesheet href=blank.css media=\"  \">\
                      <link rel=\"alternate stylesheet\" href=alt.css>\
@@ -2068,6 +2072,13 @@ mod tests {
             !requested
                 .iter()
                 .any(|url| url.ends_with("alt.css") || url.ends_with("off.css"))
+        );
+        assert_eq!(
+            requested
+                .iter()
+                .filter(|url| *url == "https://example.com/")
+                .count(),
+            1
         );
     }
 

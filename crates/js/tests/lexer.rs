@@ -1,6 +1,20 @@
 use js::lexer::{Token, tokenize};
 
 #[test]
+fn numeric_literals_allow_member_access_after_a_decimal_point() {
+    assert_eq!(
+        tokenize("1..toString()"),
+        vec![
+            Token::Number(1.0),
+            Token::Dot,
+            Token::Identifier("toString".into()),
+            Token::LeftParen,
+            Token::RightParen,
+        ]
+    );
+}
+
+#[test]
 fn lexes_adjacent_numbers_operators_and_identifiers() {
     assert_eq!(
         tokenize("let total=12.5+count;"),

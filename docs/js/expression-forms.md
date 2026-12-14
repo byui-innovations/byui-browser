@@ -22,7 +22,7 @@ see [regular-expressions.md](regular-expressions.md) for behavior and limits.
 | `x &&= y`, `x \|\|= y`, `x ??= y` | Skip the right side **and the store** when the left value decides the result, so `const c = 1; c \|\|= 2` is not an error. |
 | `a ?? b` | Right side runs only for `null` or `undefined`. Mixing `??` with `\|\|` or `&&` without parentheses is a syntax error, as in JavaScript. |
 | `typeof x`, `void x`, `+x` | `typeof` of an undeclared name is `"undefined"` instead of an error; other failures, such as reading an uninitialized `let`, still throw. Arrays and `null` are `"object"`. |
-| `delete o.k`, `delete o[k]` | Returns a boolean. Removes own properties, leaving a hole in arrays. `length`, read-only, and host accessor properties are not deleted (`false`). Deleting from `null`/`undefined` or from a function is a runtime error. `delete name` and `delete a?.b` are syntax errors. |
+| `delete o.k`, `delete o[k]` | Returns a boolean. Removes configurable own properties from objects and functions, leaving a hole in arrays. `length`, read-only, and host accessor properties are not deleted (`false`). Deleting from `null`/`undefined` is a runtime error. `delete name` and `delete a?.b` are syntax errors. |
 | `k in o`, `v instanceof C` | `in` follows prototype chains for objects and arrays and needs an object, array, or function on the right. `instanceof` needs a function that has an object `prototype`, which only bytecode constructors (functions and classes) have. A non-object left side is `false`. |
 | `a ** b` | Right associative; `-a ** b` is a syntax error. `1 ** Infinity` and a `NaN` exponent give `NaN`, as in JavaScript. |
 | `` `a${b}c` `` | Substitutions are full comma expressions and can nest templates. Text is joined as `"" + value` would join it. Line breaks are kept (`\r\n` becomes `\n`). |
@@ -88,7 +88,6 @@ to its implementation:
   conversion (`valueOf` before `toString` for objects), not `ToString`.
 - **Iterator protocol**: spread, `for...of`, and array destructuring read
   arrays and strings directly and other objects through `Symbol.iterator`.
-- **`delete` on functions** is a runtime error instead of a property removal.
 - **Large array literals**: a literal with 65,536 or more elements without
   spread is not compiled; build it with spread or a loop.
 - **Class members**: the VM supports static/instance methods and fields,

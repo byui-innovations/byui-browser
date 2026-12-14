@@ -10,10 +10,8 @@
 //!   change a read-only value; other attribute changes are applied.
 //! - Primitive wrapper objects do not exist: `Object('a')` returns a fresh
 //!   empty object, and descriptors of string primitives are synthesized.
-//! - `Object.getPrototypeOf` of a function is its parent class for a derived
-//!   class (`class B extends A`) and `Function.prototype` otherwise.
-//!   `Object.setPrototypeOf` on a function is ignored, so static inheritance
-//!   only comes from `extends`.
+//! - `Object.getPrototypeOf` of a function follows its explicit static
+//!   prototype link, then its class parent, then `Function.prototype`.
 //! - Symbol-keyed properties are reported by neither `getOwnPropertyNames`
 //!   nor `getOwnPropertySymbols` (which always returns an empty array).
 
@@ -30,6 +28,13 @@ use crate::{HostFunction, JsResult, Value};
 
 fn argument(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
+}
+
+fn set_function_prototype(target: &Value, prototype: Option<Value>) -> Value {
+    if let Value::Function(function) = target {
+        function.set_function_prototype(prototype);
+    }
+    target.clone()
 }
 
 /// The property table backing `value`: objects and arrays themselves, and a
@@ -310,6 +315,25 @@ fn define_properties(target: &Value, properties: &Value) -> JsResult<()> {
     Ok(())
 }
 
+/// Finds a script accessor for `key` on `target` or its prototype chain.
+fn inherited_script_accessor(
+    target: &Value,
+    key: &str,
+) -> Option<(Option<Function>, Option<Function>)> {
+    let mut current = match target {
+        Value::Object(object) | Value::Array(object) => object.clone(),
+        Value::Function(function) => function.property_table()?,
+        _ => return None,
+    };
+    for _ in 0..128 {
+        if let Some(accessor) = current.own_script_accessor(key) {
+            return Some(accessor);
+        }
+        current = current.prototype()?;
+    }
+    None
+}
+
 /// `SameValue`: like `===`, except `NaN` equals itself and `+0` differs
 /// from `-0`.
 pub(crate) fn same_value(left: &Value, right: &Value) -> bool {
@@ -536,6 +560,11 @@ fn build_object_constructor() -> Function {
             }
             // A derived class constructor inherits from its parent class.
             if let Value::Function(function) = &target
+                && let Some(prototype) = function.function_prototype()
+            {
+                return Ok(prototype);
+            }
+            if let Value::Function(function) = &target
                 && let Some(parent) = function.parent()
             {
                 return Ok(Value::Function(parent.clone()));
@@ -551,9 +580,20 @@ fn build_object_constructor() -> Function {
             let prototype = match argument(args, 1) {
                 Value::Null => None,
                 Value::Object(prototype) | Value::Array(prototype) => Some(prototype),
-                Value::Function(_) => return Ok(target),
+                Value::Function(prototype) => {
+                    return Ok(set_function_prototype(
+                        &target,
+                        Some(Value::Function(prototype)),
+                    ));
+                }
                 _ => return Err(type_error("Object prototype may only be an Object or null")),
             };
+            if let Value::Function(_) = &target {
+                return Ok(set_function_prototype(
+                    &target,
+                    prototype.map(Value::Object),
+                ));
+            }
             if let Value::Object(object) | Value::Array(object) = &target
                 && !object.set_prototype(prototype)
             {
@@ -668,10 +708,15 @@ pub(super) fn install_prototype(prototype: &Object) {
                 return Ok(Value::Boolean(false));
             }
             let mut current = effective_prototype(&target);
+            let mut seen = Vec::new();
             while let Some(prototype) = current {
                 if prototype == this {
                     return Ok(Value::Boolean(true));
                 }
+                if seen.contains(&prototype) {
+                    return Ok(Value::Boolean(false));
+                }
+                seen.push(prototype.clone());
                 current = effective_prototype(&Value::Object(prototype));
             }
             Ok(Value::Boolean(false))
@@ -707,4 +752,54 @@ pub(super) fn install_prototype(prototype: &Object) {
         }),
     );
     method("valueOf", 0, Arc::new(|_| Ok(host_this())));
+    method(
+        "__defineGetter__",
+        2,
+        Arc::new(|args| {
+            let target = host_this();
+            let key = to_property_key(&argument(args, 0));
+            let Some(Value::Function(getter)) = args.get(1) else {
+                return Err(type_error("__defineGetter__ requires a function"));
+            };
+            let descriptor = Object::new();
+            descriptor.set("get", Value::Function(getter.clone()));
+            define_property(&target, &key, &Value::Object(descriptor))?;
+            Ok(Value::Undefined)
+        }),
+    );
+    method(
+        "__defineSetter__",
+        2,
+        Arc::new(|args| {
+            let target = host_this();
+            let key = to_property_key(&argument(args, 0));
+            let Some(Value::Function(setter)) = args.get(1) else {
+                return Err(type_error("__defineSetter__ requires a function"));
+            };
+            let descriptor = Object::new();
+            descriptor.set("set", Value::Function(setter.clone()));
+            define_property(&target, &key, &Value::Object(descriptor))?;
+            Ok(Value::Undefined)
+        }),
+    );
+    method(
+        "__lookupGetter__",
+        1,
+        Arc::new(|args| {
+            let key = to_property_key(&argument(args, 0));
+            Ok(inherited_script_accessor(&host_this(), &key)
+                .and_then(|(getter, _)| getter)
+                .map_or(Value::Undefined, Value::Function))
+        }),
+    );
+    method(
+        "__lookupSetter__",
+        1,
+        Arc::new(|args| {
+            let key = to_property_key(&argument(args, 0));
+            Ok(inherited_script_accessor(&host_this(), &key)
+                .and_then(|(_, setter)| setter)
+                .map_or(Value::Undefined, Value::Function))
+        }),
+    );
 }

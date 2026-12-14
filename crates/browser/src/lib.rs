@@ -26,8 +26,7 @@ use webapis::session_storage::register_session_storage;
 use webapis::{
     AlertSink, ConsoleSink, Document, LocationNavigate, ViewportSize, dispatch_window_keydown,
     dispatch_window_keyup, register_alert, register_console, register_location_with_navigation,
-    register_print, register_shared_document_with_location, register_window_with_security_context,
-    report_window_error,
+    register_print, register_shared_document_with_location, report_window_error,
 };
 
 pub mod byui_provider;
@@ -1105,7 +1104,6 @@ impl BrowserRuntime {
                 .set_jit_backend(js::jit::BackendRequest::from_env())
                 .diagnosis()
         );
-        register_window_with_security_context(&mut realm, security_context.clone())?;
         register_print(&mut realm, Arc::clone(&console))?;
         register_console(&mut realm, console)?;
         register_alert(&mut realm, alert_sink)?;
@@ -1116,6 +1114,18 @@ impl BrowserRuntime {
             viewport,
             document_policy::allows_eval(&policy),
         )?;
+        // Register the Window realm exactly once. Re-registering it first with
+        // a blank URL and then with the document URL creates duplicate global
+        // constructors (notably URL/URLSearchParams) whose prototypes do not
+        // agree with instances created by the page. Keep the trusted origin
+        // exposure from the security context without replacing the realm.
+        let serialized_origin = security_context.origin().ascii_serialization();
+        window.set("origin", Value::String(serialized_origin.clone()));
+        window.set(
+            "__postMessageOrigin",
+            Value::String(serialized_origin.clone()),
+        );
+        realm.register_global_value("origin", Value::String(serialized_origin))?;
         webapis::register_fetch_with_document_policy(
             &mut realm,
             Arc::clone(&controller),
@@ -1193,7 +1203,6 @@ impl BrowserRuntime {
         } else {
             sources
         };
-
         let lifecycle = webapis::install_document_lifecycle(&document)?;
         let scripts = scripts::ScriptLoader::new(scripts::ScriptLoaderParts {
             document: Arc::clone(&document),
@@ -1226,6 +1235,7 @@ impl BrowserRuntime {
         // (already downloaded by the loader, so they run in document order).
         let order = parser_script_order(&elements, sources.len());
         log::debug!("evaluating {} page scripts", order.len());
+        let normal_script_limits = realm.execution_limits();
         let mut results = vec![Value::Undefined; sources.len()];
         let mut initial_script_errors = Vec::new();
         let mut run_parser_script = |index: usize, errors: &mut Vec<js::JsError>| {
@@ -1243,7 +1253,19 @@ impl BrowserRuntime {
                     .map_or_else(|_| src.to_owned(), |url| url.to_string()),
                 None => format!("{initial_url} (inline script {index})"),
             };
+            let script_limits = page_script_limits(source.len(), normal_script_limits);
+            if script_limits != normal_script_limits {
+                log::warn!(
+                    "limiting large page script {index} ({} bytes) to {} steps so the page can paint",
+                    source.len(),
+                    script_limits.step_limit
+                );
+                realm.set_execution_limits(script_limits);
+            }
             let result = realm.evaluate_named_script(source, Some(&name));
+            if script_limits != normal_script_limits {
+                realm.set_execution_limits(normal_script_limits);
+            }
             lifecycle.set_current_script(previous);
             let checkpoint = webapis::run_window_microtasks(&window);
             let hashchange_checkpoint = webapis::run_window_hashchange_events(&window);
@@ -1320,26 +1342,24 @@ impl BrowserRuntime {
         lifecycle.dispatch_pageshow(&window)?;
         webapis::run_window_microtasks(&window)?;
         scripts.mark_markup_scripts_started();
-        Ok(BootedPage {
-            session: PageSession {
-                realm,
-                window,
-                document,
-                source_url: initial_url.to_owned(),
-                initial_script_errors,
-                static_document,
-                document_policy: policy,
-                scripts,
-                subresources,
-                last_animation_frame: Mutex::new(None),
-                storage_context: storage_bridge::PageStorageContext::new(
-                    security_context,
-                    Arc::clone(&self.cookies),
-                    Arc::clone(&self.permission_policy),
-                ),
-            },
-            results,
-        })
+        let session = PageSession {
+            realm,
+            window,
+            document,
+            source_url: initial_url.to_owned(),
+            initial_script_errors,
+            static_document,
+            document_policy: policy,
+            scripts,
+            subresources,
+            last_animation_frame: Mutex::new(None),
+            storage_context: storage_bridge::PageStorageContext::new(
+                security_context,
+                Arc::clone(&self.cookies),
+                Arc::clone(&self.permission_policy),
+            ),
+        };
+        Ok(BootedPage { session, results })
     }
 }
 
@@ -1950,6 +1970,52 @@ pub fn welcome_page() -> Page {
 
 /// Longest time the `load` event waits for scripts that page scripts
 /// inserted during loading to download and run.
+/// External bundles above this size are commonly framework/polyfill bundles.
+/// They must not monopolize the parser thread before the already parsed page
+/// can be painted.
+const LARGE_PAGE_SCRIPT_BYTES: usize = 1024 * 1024;
+/// Budget for a large parser script. The authentication bundle is a complete
+/// application rather than a short page script; stopping it after one million
+/// VM steps leaves its polyfills half-installed and mixes native and polyfilled
+/// URLSearchParams objects. Nested callback VMs inherit this limit.
+const LARGE_PAGE_SCRIPT_STEPS: u64 = 100_000_000;
+
+fn page_script_limits(
+    source_bytes: usize,
+    normal: js::runtime::ExecutionLimits,
+) -> js::runtime::ExecutionLimits {
+    if source_bytes < LARGE_PAGE_SCRIPT_BYTES || normal.step_limit <= LARGE_PAGE_SCRIPT_STEPS {
+        return normal;
+    }
+    js::runtime::ExecutionLimits {
+        step_limit: LARGE_PAGE_SCRIPT_STEPS,
+        ..normal
+    }
+}
+
+#[cfg(test)]
+mod page_script_limit_tests {
+    use super::{LARGE_PAGE_SCRIPT_BYTES, LARGE_PAGE_SCRIPT_STEPS, page_script_limits};
+
+    #[test]
+    fn ordinary_scripts_keep_the_realm_budget() {
+        let normal = js::runtime::ExecutionLimits::default();
+        assert_eq!(
+            page_script_limits(LARGE_PAGE_SCRIPT_BYTES - 1, normal),
+            normal
+        );
+    }
+
+    #[test]
+    fn large_scripts_receive_a_paint_friendly_budget() {
+        let normal = js::runtime::ExecutionLimits::default();
+        let limited = page_script_limits(LARGE_PAGE_SCRIPT_BYTES, normal);
+        assert_eq!(limited.step_limit, LARGE_PAGE_SCRIPT_STEPS);
+        assert_eq!(limited.call_depth_limit, normal.call_depth_limit);
+        assert_eq!(limited.loop_iteration_limit, normal.loop_iteration_limit);
+    }
+}
+
 const LOAD_EVENT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the event loop checks on script downloads in flight when no

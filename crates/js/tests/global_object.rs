@@ -122,6 +122,29 @@ fn a_host_object_registered_as_global_this_becomes_the_global_object() {
 }
 
 #[test]
+fn replacing_a_global_object_property_updates_unqualified_reads() {
+    let mut realm = Realm::new();
+    let window = Object::new();
+    realm
+        .register_global_value("window", Value::Object(window.clone()))
+        .unwrap();
+    realm
+        .register_global_value("globalThis", Value::Object(window))
+        .unwrap();
+    realm
+        .register_global_value("URLSearchParams", Value::String("native".into()))
+        .unwrap();
+
+    assert_eq!(
+        eval(
+            &realm,
+            "globalThis.URLSearchParams = 'polyfill'; URLSearchParams"
+        ),
+        Value::String("polyfill".into())
+    );
+}
+
+#[test]
 fn call_and_apply_spread_array_likes_and_keep_receivers() {
     let realm = Realm::new();
     assert_eq!(

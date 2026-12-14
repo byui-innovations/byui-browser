@@ -71,6 +71,23 @@ impl PermissionPolicy {
         }
     }
 
+    /// Returns the effective cookie decision for an origin.
+    ///
+    /// Cookies are ordinary browser state for HTTP(S) sites, so an origin
+    /// without an explicit decision is granted cookie access by default.
+    /// Explicit grants and denials always win; non-web origins remain denied.
+    #[must_use]
+    pub fn cookie_state(&self, origin: &Origin) -> PermissionState {
+        self.decision(origin, PermissionKind::Cookies)
+            .unwrap_or_else(|| {
+                if matches!(origin.scheme(), "http" | "https") {
+                    PermissionState::Granted
+                } else {
+                    PermissionState::Denied
+                }
+            })
+    }
+
     /// Returns the recorded decision for `origin` and `permission`.
     ///
     /// Unlike [`Self::check`], this distinguishes an unrecorded decision from
@@ -154,6 +171,19 @@ mod tests {
             policy.check(&site, PermissionKind::Cookies),
             PermissionState::Denied
         );
+    }
+
+    #[test]
+    fn web_origins_allow_cookies_by_default_but_explicit_denial_wins() {
+        let site = origin("https", "example.com", 443);
+        let internal = origin("byui", "welcome", 443);
+        let mut policy = PermissionPolicy::new();
+
+        assert_eq!(policy.cookie_state(&site), PermissionState::Granted);
+        assert_eq!(policy.cookie_state(&internal), PermissionState::Denied);
+
+        policy.deny(site.clone(), PermissionKind::Cookies);
+        assert_eq!(policy.cookie_state(&site), PermissionState::Denied);
     }
 
     #[test]

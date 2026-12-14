@@ -53,3 +53,19 @@ fn get_and_set_remain_ordinary_keys() {
         Value::Number(4.0)
     );
 }
+
+#[test]
+fn a_getter_can_replace_itself_with_define_property() {
+    assert_eq!(
+        bytecode(
+            "var o = { get a() { return Object.defineProperty(this, 'a', { value: 7 }).a; } }; o.a"
+        ),
+        Value::Number(7.0)
+    );
+    assert_eq!(
+        bytecode(
+            "Object.create(Object.defineProperty({}, 'a', { get: function() { return Object.defineProperty(this, 'a', { value: 7 }).a; } })).a"
+        ),
+        Value::Number(7.0)
+    );
+}

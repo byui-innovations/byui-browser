@@ -7,6 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use super::{Function, WeakFunction};
 use crate::{HostFunction, JsResult, Value};
 
+/// Maximum prototype links inspected by one object operation.
+///
+/// Prototype cycles are rejected when they are created, but a bound is still
+/// required for host-created objects and corrupted state. Keeping the walk
+/// allocation-free matters for property-heavy pages.
+const MAX_PROTOTYPE_CHAIN_DEPTH: usize = 1024;
+
 /// A thread-safe host getter for a JavaScript object property.
 pub type HostGetter = Arc<dyn Fn() -> JsResult<Value> + Send + Sync>;
 /// A thread-safe host setter for a JavaScript object property.
@@ -342,11 +349,17 @@ impl Object {
     /// `Object.prototype`.
     pub fn set_prototype(&self, prototype: Option<Object>) -> bool {
         let mut link = prototype.clone();
-        while let Some(object) = link {
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(object) = link else {
+                break;
+            };
             if object == *self {
                 return false;
             }
             link = object.prototype();
+        }
+        if link.is_some() {
+            return false;
         }
         self.flags().null_prototype = prototype.is_none();
         *self.prototype_slot() = prototype;
@@ -493,7 +506,7 @@ impl Object {
         receiver: &Value,
     ) -> JsResult<Option<Value>> {
         let mut current = self.clone();
-        loop {
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
             if let Some(value) = current.get_own_with_receiver(key, receiver)? {
                 return Ok(Some(value));
             }
@@ -511,6 +524,7 @@ impl Object {
                 }
             };
         }
+        Ok(None)
     }
 
     /// Reads only an own property (data, host accessor, script accessor, or
@@ -670,7 +684,10 @@ impl Object {
 
     pub(crate) fn script_getter(&self, key: &str) -> Option<Function> {
         let mut current = self.clone();
-        loop {
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            if current.get_own(key).is_some() {
+                return None;
+            }
             if let Some((_, getter, _)) = current
                 .0
                 .script_accessors
@@ -683,11 +700,15 @@ impl Object {
             }
             current = current.prototype()?;
         }
+        None
     }
 
     pub(crate) fn script_setter(&self, key: &str) -> Option<Function> {
         let mut current = self.clone();
-        loop {
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            if current.get_own(key).is_some() {
+                return None;
+            }
             if let Some((_, _, setter)) = current
                 .0
                 .script_accessors
@@ -700,6 +721,7 @@ impl Object {
             }
             current = current.prototype()?;
         }
+        None
     }
 
     fn set_own_accessor(&self, name: String, getter: HostGetter, setter: Option<HostSetter>) {
@@ -758,7 +780,10 @@ impl Object {
         // non-writable data property found along the chain takes precedence.
         if self.get_own(&key).is_none() {
             let mut current = Some(self.clone());
-            while let Some(object) = current {
+            for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+                let Some(object) = current else {
+                    break;
+                };
                 if let Some((_, setter)) = object.own_script_accessor(&key) {
                     if let Some(setter) = setter {
                         super::intrinsics::call_function(

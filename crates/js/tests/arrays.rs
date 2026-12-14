@@ -101,6 +101,30 @@ fn arrays_convert_to_numbers_the_same_on_both_engines() {
 }
 
 #[test]
+fn insertion_sort_style_callback_completes_in_the_bytecode_vm() {
+    let source = r#"
+        (function (e, t) {
+            for (var n, r, a = e.length, o = 1; o < a;) {
+                for (r = o, n = e[o]; r && t(e[r - 1], n) > 0;) e[r] = e[--r];
+                r !== o++ && (e[r] = n);
+            }
+            return e;
+        })([3, 1, 2], function (a, b) { return a - b; }).join(',')
+    "#;
+    assert_eq!(run_vm(source), Ok(string("1,2,3")));
+}
+
+#[test]
+fn regexp_split_feature_probes_terminate() {
+    let source = r#"
+        [".".split(/(.?)(.?)/).length,
+         ".".split(/()()/).length,
+         "".split(/.?/).length].join(',')
+    "#;
+    assert_eq!(run_vm(source), Ok(string("4,1,0")));
+}
+
+#[test]
 fn evaluation_order_is_object_then_key_then_value() {
     let log = "let log = ''; function note(x) { log = log + x; return x; } ";
     assert_eq!(

@@ -1092,11 +1092,18 @@ fn register_window_object(
     let nesting_context = Arc::new(AtomicU32::new(0));
 
     window.set_read_only("navigator", Value::Object(navigator_for_window));
+    // Expose the Window before interface registration. Interface globals such
+    // as URL must be installed on both the realm and window together so page
+    // feature detection cannot observe two different global surfaces.
+    realm.register_global_value("window", Value::Object(window.clone()))?;
     // A Window without an associated Document has no selection. Document
     // registration replaces this with the document's singleton Selection.
     window.set_method("getSelection", Arc::new(|_| Ok(Value::Null)));
     window.set("customElements", Value::Object(custom_elements.clone()));
-    crate::url::register(realm)?;
+    // Expose both interfaces from the same global surface. Core-js feature
+    // detection can then retain this implementation instead of combining a
+    // page polyfill with objects created by the native half.
+    crate::url::register(realm, true, true)?;
     crate::headers::register(realm, &window)?;
     crate::blob::register(realm)?;
     crate::form_data::register(realm)?;
@@ -2896,13 +2903,64 @@ fn register_window_object(
         &event_target,
         Some(evaluator.clone()),
     );
-    realm.register_global_value("window", Value::Object(window.clone()))?;
     crate::event_constructors::register(realm)?;
     realm.register_global_value("self", Value::Object(window.clone()))?;
     // The window is the global object: top-level `this`, sloppy-mode
     // functions called without a receiver, and `globalThis` all see it, and
     // global names resolve through its properties.
     realm.register_global_value("globalThis", Value::Object(window.clone()))?;
+    // ECMAScript built-ins are available through the realm's unresolved-name
+    // fallback, but browser pages also access them through `window`. Mirror
+    // the supported standard constructors onto the Window global so host
+    // pages observe the same surface in both forms (for example `Date` and
+    // `window.Date`).
+    for name in [
+        "Object",
+        "Function",
+        "Boolean",
+        "Number",
+        "String",
+        "Array",
+        "RegExp",
+        "Date",
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "EvalError",
+        "URIError",
+        "AggregateError",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "Promise",
+        "Proxy",
+        "Symbol",
+        "BigInt",
+        "Math",
+        "JSON",
+        "ArrayBuffer",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int8Array",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "TextEncoder",
+        "TextDecoder",
+        "Reflect",
+        "WeakRef",
+        "FinalizationRegistry",
+    ] {
+        if let Ok(value) = realm.evaluate_script(name) {
+            window.set_read_only(name, value);
+        }
+    }
     realm.register_global_value("history", Value::Object(history.clone()))?;
     realm.register_global_value(
         "structuredClone",
