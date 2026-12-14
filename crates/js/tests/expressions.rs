@@ -509,6 +509,20 @@ fn delete_removes_own_properties() {
 }
 
 #[test]
+fn delete_removes_configurable_function_properties() {
+    assert_eq!(
+        show("let f = function () {}; f.temp = 1; delete f.temp; 'temp' in f"),
+        boolean(false)
+    );
+    assert_eq!(
+        show(
+            "let f = function () {}; Object.defineProperty(f, 'temp', { value: 1, configurable: false }); delete f.temp"
+        ),
+        boolean(false)
+    );
+}
+
+#[test]
 fn delete_on_arrays_leaves_a_hole() {
     assert_eq!(
         show("let a = [1, 2, 3]; delete a[1]; a[1]"),

@@ -52,6 +52,8 @@ mod tab_strip;
 mod tabs;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod theme_preference;
+#[cfg(target_os = "windows")]
+mod windows_webview;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use app::{Platform, run};

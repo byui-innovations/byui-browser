@@ -131,7 +131,7 @@ fn install_prototype(prototype: &Object, kind: Kind) {
         method(
             "add",
             1,
-            Arc::new(|args| {
+            Arc::new(move |args| {
                 let (this, entries) = entries_of("add")?;
                 let value = argument(args, 0);
                 insert(&entries, value.clone(), value);
@@ -142,22 +142,25 @@ fn install_prototype(prototype: &Object, kind: Kind) {
         method(
             "get",
             1,
-            Arc::new(|args| {
+            Arc::new(move |args| {
                 let (_, entries) = entries_of("get")?;
                 let key = argument(args, 0);
-                Ok(snapshot(&entries)
+                let value = snapshot(&entries)
                     .into_iter()
                     .find(|(current, _)| same_value_zero(current, &key))
                     .map(|(_, value)| value)
-                    .unwrap_or(Value::Undefined))
+                    .unwrap_or(Value::Undefined);
+                Ok(value)
             }),
         );
         method(
             "set",
             2,
-            Arc::new(|args| {
+            Arc::new(move |args| {
                 let (this, entries) = entries_of("set")?;
-                insert(&entries, argument(args, 0), argument(args, 1));
+                let key = argument(args, 0);
+                let value = argument(args, 1);
+                insert(&entries, key, value);
                 Ok(this)
             }),
         );

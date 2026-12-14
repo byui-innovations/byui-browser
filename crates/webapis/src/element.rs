@@ -138,6 +138,20 @@ pub(crate) fn element_object(element: Element, document: Arc<Mutex<Document>>) -
             .into(),
         ),
     );
+    if element.local_name == "script"
+        && let Some(source) = element.get_attribute("src")
+    {
+        // Bundled scripts commonly discover their asset base through
+        // `document.currentScript.src` (webpack's automatic public path).
+        // Expose the resolved URL instead of leaving this standard member
+        // undefined while the script is executing.
+        let base = crate::node::base_uri(&document);
+        let source = net::Url::parse(&base)
+            .ok()
+            .and_then(|base| base.join(source).ok())
+            .map_or_else(|| source.to_owned(), |url| url.to_string());
+        object.set_read_only("src", Value::String(source));
+    }
     object.set_read_only("style", Value::Object(style::style_object(node, &document)));
     let get_attribute_document = document.clone();
     object.set_method(

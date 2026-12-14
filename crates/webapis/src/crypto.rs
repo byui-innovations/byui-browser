@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use getrandom::fill;
 use js::{HostFunction, JsError, JsResult, Object, Realm, Value};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const MAX_RANDOM_VALUES_BYTES: usize = 65_536;
 
@@ -82,17 +83,65 @@ fn random_bytes_api(arguments: &[Value]) -> JsResult<Value> {
     Ok(Value::Array(array))
 }
 
+fn bytes_from_value(value: &Value) -> Vec<u8> {
+    let object = match value {
+        Value::Array(array) | Value::Object(array) => array,
+        _ => return Vec::new(),
+    };
+    let length = match object.get("length") {
+        Some(Value::Number(length)) if length.is_finite() && length >= 0.0 => length as usize,
+        _ => 0,
+    };
+    (0..length)
+        .map(|index| match object.get(&index.to_string()) {
+            Some(Value::Number(value)) if value.is_finite() => value as i64 as u8,
+            Some(Value::Boolean(true)) => 1,
+            _ => 0,
+        })
+        .collect()
+}
+
+fn digest(arguments: &[Value]) -> JsResult<Value> {
+    let algorithm = match arguments.first() {
+        Some(Value::String(name)) => name.to_ascii_uppercase(),
+        Some(Value::Object(options)) => options
+            .get("name")
+            .map(|value| value.to_string().to_ascii_uppercase())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let bytes = bytes_from_value(arguments.get(1).unwrap_or(&Value::Undefined));
+    let digest = match algorithm.as_str() {
+        "SHA-256" => Sha256::digest(bytes).to_vec(),
+        "SHA-384" => Sha384::digest(bytes).to_vec(),
+        "SHA-512" => Sha512::digest(bytes).to_vec(),
+        _ => {
+            return Err(JsError::runtime(format!(
+                "crypto.subtle.digest() does not support {algorithm:?}"
+            )));
+        }
+    };
+    let result = Object::new();
+    for (index, byte) in digest.into_iter().enumerate() {
+        result.set(index.to_string(), Value::Number(f64::from(byte)));
+    }
+    result.set("length", Value::Number(result.len() as f64));
+    Ok(js::runtime::resolved_promise(Value::Array(result)))
+}
+
 /// Registers the stable `window.crypto` object and its global alias.
 ///
 /// `getRandomValues()` uses the operating system's cryptographically secure
 /// random source and accepts this engine's ordinary JavaScript arrays because
 /// typed arrays are not implemented yet. The Web Crypto specification requires
 /// an integer typed array; callers should treat ordinary-array support as a
-/// temporary engine limitation. `subtle` is present as a stable empty object,
-/// but its cryptographic operations are not implemented yet.
+/// temporary engine limitation. `subtle.digest()` supports SHA-256, SHA-384,
+/// and SHA-512 and resolves to an array-like byte buffer until native
+/// `ArrayBuffer` values are exposed to Web APIs.
 pub fn register_crypto(realm: &mut Realm, window: &Object) -> JsResult<()> {
     let crypto = Object::new();
     let subtle = Object::new();
+    subtle.set_method("digest", Arc::new(digest));
     crypto.set_read_only("subtle", Value::Object(subtle));
     let get_random_values: HostFunction = Arc::new(get_random_values);
     crypto.set_method("getRandomValues", get_random_values);

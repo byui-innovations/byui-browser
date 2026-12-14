@@ -7,8 +7,8 @@ keeps the native Windows titlebar and frame.
 
 ## Run
 
-Requires Windows, Rust 1.88 or newer, and the Visual C++ build tools. From the
-repository root:
+Requires Windows, Rust 1.88 or newer, the Visual C++ build tools, and the
+Evergreen Microsoft Edge WebView2 Runtime. From the repository root:
 
 ```powershell
 cargo run -p byui-browser-windows
@@ -16,8 +16,11 @@ cargo run -p byui-browser-windows
 
 `make run` selects this shell automatically on Windows.
 
-The shell starts on the built-in `byui://welcome` page. The address field is
-interactive: click it or press `Ctrl+L`, edit text, press `Enter` to navigate,
+The shell starts on the built-in BYUI Browser welcome page. Windows embeds the
+system WebView2 control for live pages, so the real Church Account and
+Canvas/Okta login documents can execute their scripts, persist cookies, and
+submit forms after navigation. The address field is interactive: click it or
+press `Ctrl+L`, edit text, press `Enter` to navigate,
 or `Escape` to cancel. HTTP and HTTPS addresses are loaded asynchronously
 through the browser loader, with a loading indicator and a built-in error page
 for failed requests. `Ctrl+R` reloads the current address without adding a
@@ -34,6 +37,8 @@ corner preference safely fall back to their system behavior.
 ## Windows verification checklist
 
 - [x] Launch the Windows shell and render the built-in welcome page.
+- [x] Navigate from the welcome page to the real Church Account login page and
+  confirm the live login form renders.
 - [x] Restore the normal window and confirm the system frame remains rounded.
 - [x] Maximize and restore it; maximized corners are square and restored
   corners should be rounded.
@@ -59,5 +64,5 @@ Automated verification for the current Windows sprint branch:
 - [x] `cargo fmt --all -- --check`
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] `cargo check -p byui-browser-windows`
-- [x] `cargo test -p browser-shell --lib` (194 tests)
+- [x] `cargo test -p browser-shell --lib`
 - [x] `git diff --check`

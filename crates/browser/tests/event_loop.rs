@@ -151,7 +151,7 @@ static ROUTES: &[(&str, &str, &str)] = &[
     (
         "/blocking.js",
         "text/javascript",
-        "note('blocking:' + document.readyState + ':' + (document.currentScript !== null));",
+        "note('blocking:' + document.readyState + ':' + (document.currentScript !== null) + ':' + document.currentScript.src.endsWith('/blocking.js'));",
     ),
     (
         "/deferred.js",
@@ -216,7 +216,7 @@ fn scripts_lifecycle_events_and_event_loop_run_in_html_order() {
     let expected_prefix = [
         "state:loading",
         "current:first",
-        "blocking:loading:true",
+        "blocking:loading:true:true",
         "inline-sync:true",
         "after-inline",
         "rsc:interactive",

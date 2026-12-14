@@ -1,6 +1,7 @@
 //! Core constructors and namespaces exposed in every realm.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::conversions::{to_int32, to_number};
 use super::{Function, Object};
@@ -8,7 +9,7 @@ use crate::{JsError, Value};
 
 /// Installs core ECMAScript values supported by this runtime.
 pub(super) fn install(state: &super::GlobalState) {
-    for name in ["Object", "Boolean"] {
+    for name in ["Object", "Boolean", "Date"] {
         if let Some(value) = value(name) {
             state.install_host(name, value);
         }
@@ -24,12 +25,56 @@ pub(crate) fn value(name: &str) -> Option<Value> {
     match name {
         "Object" => Some(Value::Function(object_constructor())),
         "Boolean" => Some(Value::Function(boolean_constructor())),
+        "Date" => Some(Value::Function(date_constructor())),
         "Math" => Some(Value::Object(math_namespace())),
         "JSON" => Some(Value::Object(json_namespace())),
         "NaN" => Some(Value::Number(f64::NAN)),
         "Infinity" => Some(Value::Number(f64::INFINITY)),
         _ => None,
     }
+}
+
+fn date_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0)
+}
+
+fn date_constructor() -> Function {
+    let date = Function::from_host_constructor(
+        "Date",
+        Arc::new(|_| Ok(Value::String(date_now().to_string()))),
+        Arc::new(|args| {
+            let milliseconds = args
+                .first()
+                .map(to_number)
+                .filter(|value| value.is_finite())
+                .unwrap_or_else(date_now);
+            let object = Object::new();
+            object.set_read_only("[[DateValue]]", Value::Number(milliseconds));
+            object.set_method(
+                "getTime",
+                Arc::new(move |_| Ok(Value::Number(milliseconds))),
+            );
+            object.set_method(
+                "valueOf",
+                Arc::new(move |_| Ok(Value::Number(milliseconds))),
+            );
+            object.set_method(
+                "toISOString",
+                Arc::new(move |_| Ok(Value::String(milliseconds.to_string()))),
+            );
+            Ok(Value::Object(object))
+        }),
+    );
+    date.set_own_property(
+        "now",
+        Value::Function(Function::from_host(
+            "now",
+            Arc::new(|_| Ok(Value::Number(date_now()))),
+        )),
+    );
+    date
 }
 
 fn object_constructor() -> Function {

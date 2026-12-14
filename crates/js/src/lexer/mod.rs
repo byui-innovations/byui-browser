@@ -759,11 +759,26 @@ fn scan_number(input: &str, chars: &mut Chars<'_>) -> Token {
             malformed |= !previous_digit || !next_digit;
             previous_digit = false;
         } else if ch == '.' {
+            // A second dot terminates a numeric literal so forms such as
+            // `1..toString()` tokenize as `1.` followed by member access.
+            // Keep consuming when a digit follows it so malformed literals
+            // such as `1.2.3` remain one invalid token.
+            if seen_decimal || seen_exponent {
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead
+                    .next()
+                    .is_some_and(|(_, next)| next.is_ascii_digit())
+                {
+                    text.push(ch);
+                    chars.next();
+                    malformed = true;
+                    continue;
+                }
+                break;
+            }
             text.push(ch);
             chars.next();
-            if seen_decimal || seen_exponent {
-                malformed = true;
-            }
             seen_decimal = true;
             previous_digit = false;
         } else if (ch == 'e' || ch == 'E') && !seen_exponent {
