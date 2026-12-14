@@ -4438,7 +4438,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 #[cfg(not(target_os = "windows"))]
                 self.start_navigation(initial_url);
+            } else {
+                // Materialize the built-in home page during startup. This
+                // keeps the first tab usable immediately, while address-bar
+                // navigation can replace it with any external website.
+                self.ensure_welcome_loaded();
             }
+            self.redraw();
         }
     }
 
