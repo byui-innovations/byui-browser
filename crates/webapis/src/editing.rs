@@ -170,6 +170,41 @@ pub fn focused_text_control(document: &Arc<Mutex<Document>>) -> Option<TextContr
     text_control_state(document, focused_element(document)?)
 }
 
+/// Returns whether a textarea is being used as a one-line form search field.
+/// Modern search pages (including Google) use `rows="1"` plus a keydown
+/// listener to make a textarea submit on Enter. If that listener cannot run,
+/// preserving the browser's useful one-line search behavior is preferable to
+/// inserting an invisible newline and making the search appear dead.
+pub fn is_single_row_textarea(document: &Arc<Mutex<Document>>, node: NodeID) -> bool {
+    let locked = document.lock().unwrap();
+    let Some(element) = locked.element_snapshot(node) else {
+        return false;
+    };
+    if element.get_name() != "textarea"
+        || element
+            .get_attribute("rows")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            != Some(1)
+    {
+        return false;
+    }
+    let source = match locked.html_document() {
+        Ok(source) => source,
+        Err(_) => return false,
+    };
+    let mut parent = source.get_node(node).and_then(|entry| entry.get_parent());
+    while let Some(current) = parent {
+        if source
+            .get_node(current)
+            .is_some_and(|entry| matches!(entry.get_kind(), html::NodeKind::Element(element) if element.get_name() == "form"))
+        {
+            return true;
+        }
+        parent = source.get_node(current).and_then(|entry| entry.get_parent());
+    }
+    false
+}
+
 /// Moves focus for a pointer press on `node` (a layout hit test).
 ///
 /// The nearest focusable inclusive ancestor of `node` gains focus; a press

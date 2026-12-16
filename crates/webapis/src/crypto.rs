@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use getrandom::fill;
+use sha1::Sha1;
 use js::{HostFunction, JsError, JsResult, Object, Realm, Value};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -112,6 +113,7 @@ fn digest(arguments: &[Value]) -> JsResult<Value> {
     };
     let bytes = bytes_from_value(arguments.get(1).unwrap_or(&Value::Undefined));
     let digest = match algorithm.as_str() {
+        "SHA-1" => Sha1::digest(bytes).to_vec(),
         "SHA-256" => Sha256::digest(bytes).to_vec(),
         "SHA-384" => Sha384::digest(bytes).to_vec(),
         "SHA-512" => Sha512::digest(bytes).to_vec(),
@@ -135,8 +137,8 @@ fn digest(arguments: &[Value]) -> JsResult<Value> {
 /// random source and accepts this engine's ordinary JavaScript arrays because
 /// typed arrays are not implemented yet. The Web Crypto specification requires
 /// an integer typed array; callers should treat ordinary-array support as a
-/// temporary engine limitation. `subtle.digest()` supports SHA-256, SHA-384,
-/// and SHA-512 and resolves to an array-like byte buffer until native
+/// temporary engine limitation. `subtle.digest()` supports SHA-1, SHA-256,
+/// SHA-384, and SHA-512 and resolves to an array-like byte buffer until native
 /// `ArrayBuffer` values are exposed to Web APIs.
 pub fn register_crypto(realm: &mut Realm, window: &Object) -> JsResult<()> {
     let crypto = Object::new();

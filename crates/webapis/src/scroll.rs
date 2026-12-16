@@ -264,7 +264,7 @@ impl Document {
     /// content extent is estimated from `px` sizes: in-flow element children
     /// are stacked as blocks (heights summed, widths maximized), absolutely
     /// positioned children contribute `left/top + size`, and text/inline
-    /// content contributes nothing. The result is
+    /// content contributes nothing, except a `<textarea>`'s lines. The result is
     /// `max(client size, estimated extent)`. Detached and `display: none`
     /// elements report `0`.
     pub fn scroll_size(&self, node: NodeID, axis: ScrollAxis) -> f64 {
@@ -294,7 +294,40 @@ impl Document {
                     + style_px(&styles, node, "padding-bottom")
             }
         };
-        client.max(extent.round())
+        let text = match axis {
+            ScrollAxis::Y => self.textarea_content_height(source, &styles, node),
+            ScrollAxis::X => 0.0,
+        };
+        client.max(extent.max(text).round())
+    }
+
+    /// Estimated height of a `<textarea>`'s text plus padding, or `0` for
+    /// other elements. Counts explicit line breaks, at least `rows` lines
+    /// (default 2); wrapped lines are not measured. Scripts that resize a
+    /// textarea to its `scrollHeight` would otherwise collapse it.
+    fn textarea_content_height(
+        &self,
+        source: &HTMLDocument,
+        styles: &ComputedStyles,
+        node: NodeID,
+    ) -> f64 {
+        // `textarea_value` is `None` for every other element.
+        let Some(value) = self.textarea_value(node) else {
+            return 0.0;
+        };
+        let rows = match source.get_node(node).map(|node| node.get_kind()) {
+            Some(NodeKind::Element(element)) => element
+                .get_attribute("rows".to_string())
+                .and_then(|rows| rows.get_value().trim().parse::<usize>().ok()),
+            _ => None,
+        }
+        .filter(|rows| *rows > 0)
+        .unwrap_or(2);
+        let font_size = px(styles.value_for(node, "font-size")).unwrap_or(13.333);
+        let line_height = px(styles.value_for(node, "line-height")).unwrap_or(font_size * 1.2);
+        value.split('\n').count().max(rows) as f64 * line_height
+            + style_px(styles, node, "padding-top")
+            + style_px(styles, node, "padding-bottom")
     }
 
     /// Returns the current scroll offset of `node` along `axis` in CSS pixels
@@ -513,6 +546,24 @@ mod tests {
                  t.innerHTML + '|' + t.childNodes.length"
             ),
             Value::String("a&lt;b><br>c|3".into())
+        );
+    }
+
+    #[test]
+    fn textarea_scroll_height_covers_its_lines() {
+        let mut realm = realm_with(
+            "<textarea id='t' rows='1' style='font-size: 20px; line-height: 24px; padding: 0'></textarea>",
+        );
+        assert_eq!(
+            eval(&mut realm, "document.getElementById('t').scrollHeight"),
+            Value::Number(24.0)
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var t = document.getElementById('t'); t.value = 'a\\nb'; t.scrollHeight"
+            ),
+            Value::Number(48.0)
         );
     }
 }
