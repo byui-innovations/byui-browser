@@ -9,8 +9,7 @@
 #[cfg(target_os = "windows")]
 fn main() {
     browser_shell::run(browser_shell::Platform {
-        // Start on the Church Account sign-in entry page. Navigation still
-        // uses the shared loader, cookies, redirects, history, and renderer.
+        // Start on the built-in BYUI Browser home page.
         initial_url: "byui://welcome",
         // Keep the native Windows titlebar and frame. Windows supplies the
         // native titlebar and resize borders; the callback below makes the

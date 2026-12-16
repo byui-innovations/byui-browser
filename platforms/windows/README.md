@@ -8,7 +8,7 @@ keeps the native Windows titlebar and frame.
 ## Run
 
 Requires Windows, Rust 1.88 or newer, the Visual C++ build tools, and the
-Evergreen Microsoft Edge WebView2 Runtime. From the repository root:
+From the repository root:
 
 ```powershell
 cargo run -p byui-browser-windows
@@ -16,18 +16,22 @@ cargo run -p byui-browser-windows
 
 `make run` selects this shell automatically on Windows.
 
-The shell starts on the built-in BYUI Browser welcome page. Windows embeds the
-system WebView2 control for live pages, so the real Church Account and
-Canvas/Okta login documents can execute their scripts, persist cookies, and
-submit forms after navigation. The address field is interactive: click it or
-press `Ctrl+L`, edit text, press `Enter` to navigate,
-or `Escape` to cancel. HTTP and HTTPS addresses are loaded asynchronously
-through the browser loader, with a loading indicator and a built-in error page
-for failed requests. `Ctrl+R` reloads the current address without adding a
-history visit. The toolbar Back and Forward buttons traverse successful
-session history without adding visits. Tabs, appearance settings, page source,
-site information, Find in Page, and the shared DevTools dock are available
-through the same shell implementation used by macOS and Linux.
+The shell starts on the built-in BYUI Browser welcome page. Windows uses the
+same from-scratch network, HTML, CSS, JavaScript, layout, and software paint
+pipeline as the other native shells; it does not embed WebView2 or another
+browser engine. The address field is interactive: click it or press `Ctrl+L`,
+edit text, press `Enter` to navigate, or `Escape` to cancel. HTTP and HTTPS
+addresses are loaded asynchronously through the browser loader, with a
+loading indicator and a built-in error page for failed requests. Pages whose
+markup and behavior are supported by the current engine can be rendered
+directly, including simple public pages such as `https://www.google.com/`.
+Modern sites that depend on browser APIs not yet implemented by this project
+remain an explicit compatibility target for future work. `Ctrl+R` reloads the
+current address without adding another history visit. The toolbar Back and
+Forward buttons traverse successful session history without adding visits.
+Tabs, appearance settings, page source, site information, Find in Page, and the
+shared DevTools dock are available through the same shell implementation used
+by macOS and Linux.
 
 Windows supplies the native titlebar, resize borders, and system window
 buttons. The shell explicitly requests rounded corners for a restored window
@@ -37,8 +41,8 @@ corner preference safely fall back to their system behavior.
 ## Windows verification checklist
 
 - [x] Launch the Windows shell and render the built-in welcome page.
-- [x] Navigate from the welcome page to the real Church Account login page and
-  confirm the live login form renders.
+- [ ] Navigate to `https://www.google.com/` and confirm the page renders through
+  the from-scratch loader and software renderer.
 - [x] Restore the normal window and confirm the system frame remains rounded.
 - [x] Maximize and restore it; maximized corners are square and restored
   corners should be rounded.

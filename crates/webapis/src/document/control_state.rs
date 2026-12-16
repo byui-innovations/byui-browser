@@ -15,6 +15,7 @@ use js::JsResult;
 
 use super::{Document, InputSelectionState, InputValueState};
 use crate::location::LocationNavigate;
+use crate::node_tree::NodeInput;
 
 /// Per-document state used by form controls and form submission.
 #[derive(Clone, Default)]
@@ -55,6 +56,10 @@ pub(crate) enum TextControlKind {
     SingleLine { password: bool },
     /// A multi-line `<textarea>`.
     MultiLine,
+    /// A one-line `<textarea rows="1">`, used by some search forms.
+    SingleLineTextarea,
+    /// An editable HTML element with `contenteditable` enabled.
+    ContentEditable,
 }
 
 impl Document {
@@ -120,7 +125,21 @@ impl Document {
             return None;
         }
         match element.get_name().as_str() {
-            "textarea" => Some(TextControlKind::MultiLine),
+            // Some real-world search controls use a textarea for a single
+            // visual line so they can grow with IME/composition input. Treat
+            // an explicit rows="1" control as single-line for keyboard
+            // editing and implicit form submission; ordinary textareas keep
+            // their multiline behavior.
+            "textarea" => {
+                let rows = element
+                    .get_attribute("rows".into())
+                    .and_then(|attribute| attribute.get_value().parse::<u32>().ok());
+                Some(if rows == Some(1) {
+                    TextControlKind::SingleLineTextarea
+                } else {
+                    TextControlKind::MultiLine
+                })
+            }
             "input" => {
                 let input_type = element
                     .get_attribute("type".into())
@@ -130,7 +149,10 @@ impl Document {
                     password: input_type == "password",
                 })
             }
-            _ => None,
+            _ => element
+                .get_attribute("contenteditable".into())
+                .filter(|value| !value.get_value().eq_ignore_ascii_case("false"))
+                .map(|_| TextControlKind::ContentEditable),
         }
     }
 
@@ -177,6 +199,10 @@ impl Document {
         match self.text_control_kind(node)? {
             TextControlKind::MultiLine => self.textarea_value(node),
             TextControlKind::SingleLine { .. } => self.input_value(node),
+            TextControlKind::SingleLineTextarea => self.textarea_value(node),
+            TextControlKind::ContentEditable => self
+                .html_document()
+                .and_then(|document| document.text_content(node)),
         }
     }
 
@@ -225,8 +251,12 @@ impl Document {
     ) {
         let start16 = utf16_offset(&value, start);
         let end16 = utf16_offset(&value, end.max(start));
-        self.input_values
-            .insert(node, InputValueState { value, dirty: true });
+        if self.text_control_kind(node) == Some(TextControlKind::ContentEditable) {
+            let _ = self.replace_children(node, &[NodeInput::Text(value.clone())]);
+        } else {
+            self.input_values
+                .insert(node, InputValueState { value, dirty: true });
+        }
         self.set_text_control_selection16(node, start16, end16, backward);
     }
 

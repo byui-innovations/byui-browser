@@ -6,7 +6,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -1353,6 +1356,7 @@ impl BrowserRuntime {
             scripts,
             subresources,
             last_animation_frame: Mutex::new(None),
+            animation_frames_enabled: AtomicBool::new(true),
             storage_context: storage_bridge::PageStorageContext::new(
                 security_context,
                 Arc::clone(&self.cookies),
@@ -1387,9 +1391,29 @@ pub struct PageSession {
     subresources: Option<subresources::SubresourceLoader>,
     /// When `requestAnimationFrame` callbacks last ran.
     last_animation_frame: Mutex<Option<std::time::Instant>>,
+    /// Whether the host should deliver animation-frame callbacks.
+    ///
+    /// Hosts may temporarily pause animation callbacks for pages that use a
+    /// continuous animation loop while the renderer is catching up with a
+    /// large document. Script, form, and navigation events remain enabled.
+    animation_frames_enabled: AtomicBool,
 }
 
 impl PageSession {
+    /// Enables or pauses delivery of `requestAnimationFrame` callbacks.
+    ///
+    /// Pausing frames does not disable JavaScript, input, forms, network
+    /// requests, or navigation. It only prevents a page's animation loop from
+    /// monopolizing the page-event thread while the host is rendering a large
+    /// document. New sessions enable frames by default.
+    pub fn set_animation_frames_enabled(&self, enabled: bool) {
+        self.animation_frames_enabled
+            .store(enabled, Ordering::Release);
+        if !enabled && let Ok(mut last) = self.last_animation_frame.lock() {
+            *last = None;
+        }
+    }
+
     /// Errors observed while running the initial scripts and their checkpoints,
     /// in execution order.
     ///
@@ -1762,7 +1786,9 @@ impl PageSession {
         ran += webapis::run_window_timers(&self.window)?;
         ran += webapis::run_window_messages(&self.window)?;
         let now = std::time::Instant::now();
-        if self.animation_frame_due(now).is_some_and(|due| due <= now) {
+        if self.animation_frames_enabled.load(Ordering::Acquire)
+            && self.animation_frame_due(now).is_some_and(|due| due <= now)
+        {
             *self
                 .last_animation_frame
                 .lock()
@@ -1812,10 +1838,12 @@ impl PageSession {
         } else {
             None
         };
-        [timer, self.animation_frame_due(now), scripts]
-            .into_iter()
-            .flatten()
-            .min()
+        let animation = self
+            .animation_frames_enabled
+            .load(Ordering::Acquire)
+            .then(|| self.animation_frame_due(now))
+            .flatten();
+        [timer, animation, scripts].into_iter().flatten().min()
     }
 
     /// Runs the event loop on the calling thread until no task is scheduled
@@ -1974,11 +2002,11 @@ pub fn welcome_page() -> Page {
 /// They must not monopolize the parser thread before the already parsed page
 /// can be painted.
 const LARGE_PAGE_SCRIPT_BYTES: usize = 1024 * 1024;
-/// Budget for a large parser script. The authentication bundle is a complete
-/// application rather than a short page script; stopping it after one million
-/// VM steps leaves its polyfills half-installed and mixes native and polyfilled
-/// URLSearchParams objects. Nested callback VMs inherit this limit.
-const LARGE_PAGE_SCRIPT_STEPS: u64 = 100_000_000;
+/// Budget for a large parser script. Large application bundles must get enough
+/// time to make useful DOM progress, but they cannot monopolize the page-event
+/// thread: input and navigation need to remain responsive after the page has
+/// painted. Nested callback VMs inherit this limit.
+const LARGE_PAGE_SCRIPT_STEPS: u64 = 250_000;
 
 fn page_script_limits(
     source_bytes: usize,

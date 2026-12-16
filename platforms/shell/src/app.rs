@@ -250,9 +250,6 @@ struct App {
     /// MCP clients waiting for the active tab to become idle; answered by
     /// [`App::answer_mcp_waiters`] after each turn of the event loop.
     mcp_waiters: Vec<std::sync::mpsc::Sender<crate::mcp_bridge::ActivePage>>,
-    #[cfg(target_os = "windows")]
-    /// Chromium-backed page surface for real web pages on Windows.
-    native_webview: Option<crate::windows_webview::NativeWebView>,
 }
 
 /// Messages that background threads post to the UI thread's event loop.
@@ -470,8 +467,6 @@ impl App {
             proxy: None,
             exit_requested: false,
             mcp_waiters: Vec::new(),
-            #[cfg(target_os = "windows")]
-            native_webview: None,
         }
     }
 
@@ -611,7 +606,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
-        self.sync_native_webview_to_active_tab();
+        self.sync_active_tab();
         self.ensure_welcome_loaded();
         // A fresh tab is for typing an address, as in other browsers.
         self.begin_address_edit();
@@ -630,7 +625,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
-        self.sync_native_webview_to_active_tab();
+        self.sync_active_tab();
         self.tab.address = url.to_owned();
         self.tab.address_before_edit = self.tab.address.clone();
         self.tab.title = url.to_owned();
@@ -704,7 +699,7 @@ impl App {
         self.inactive.insert(old.id, old);
         self.reset_tab_interaction();
         self.resize_elements();
-        self.sync_native_webview_to_active_tab();
+        self.sync_active_tab();
     }
 
     /// Closes tab `id`. Closing the only remaining tab quits the application
@@ -731,7 +726,7 @@ impl App {
             let next = self.tabs.active().expect("another tab remains open");
             self.tab = self.inactive.remove(&next).expect("neighbor tab state");
             self.reset_tab_interaction();
-            self.sync_native_webview_to_active_tab();
+            self.sync_active_tab();
             self.ensure_welcome_loaded();
             self.resize_elements();
         } else {
@@ -742,23 +737,7 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "windows")]
-    fn sync_native_webview_to_active_tab(&mut self) {
-        self.native_webview = None;
-        if self.tab.address == "byui://welcome" {
-            return;
-        }
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let address = browser::normalize_address(&self.tab.address)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| self.tab.address.clone());
-        self.native_webview = crate::windows_webview::NativeWebView::new(window, &address);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn sync_native_webview_to_active_tab(&mut self) {}
+    fn sync_active_tab(&mut self) {}
 
     /// Handles tab shortcuts with Control (or Command on macOS) held and no
     /// Shift or Alt: `T` opens a tab, `W` closes the active tab, `1`–`8`
@@ -1732,45 +1711,6 @@ impl App {
         behavior: NavigationBehavior,
         initiating_document: Option<net::Url>,
     ) {
-        #[cfg(target_os = "windows")]
-        let native_address = browser::normalize_address(address)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| address.to_owned());
-
-        #[cfg(target_os = "windows")]
-        if self.native_webview.is_none()
-            && address != "byui://welcome"
-            && let Some(window) = self.window.as_ref()
-        {
-            // The welcome page uses the shared renderer. Create the native
-            // page host lazily when the first real web address is requested.
-            self.native_webview =
-                crate::windows_webview::NativeWebView::new(window, &native_address);
-        }
-
-        #[cfg(target_os = "windows")]
-        if let Some(native_webview) = &self.native_webview
-            && address != "byui://welcome"
-        {
-            native_webview.navigate(&native_address);
-            self.tab.address = native_address.clone();
-            self.tab.address_before_edit = self.tab.address.clone();
-            self.tab.chrome.address_caret = self.tab.address.len();
-            match behavior {
-                NavigationBehavior::Replace => {
-                    self.tab.browser_state.replace_current(&native_address)
-                }
-                NavigationBehavior::History => {}
-                NavigationBehavior::Auto
-                | NavigationBehavior::Reload
-                | NavigationBehavior::NewTab { .. } => {
-                    self.tab.browser_state.record_visit(&native_address)
-                }
-            }
-            self.tabs.update_url(self.tab.id, &native_address);
-            self.redraw();
-            return;
-        }
         if behavior != NavigationBehavior::History
             && let Some(previous) = self.tab.history_rollback.take()
         {
@@ -2507,14 +2447,6 @@ impl App {
     }
 
     fn ensure_welcome_loaded(&mut self) {
-        #[cfg(target_os = "windows")]
-        if self.native_webview.is_some() {
-            // WebView2 owns the page DOM and navigation on Windows. Loading
-            // the synthetic welcome document here would overwrite the real
-            // URL in the shell's address bar while the child controller is
-            // already displaying the requested site.
-            return;
-        }
         if self.tab.loaded_page.is_none() {
             // Record only after the existing loader returns successfully.
             let page = browser::welcome_page();
@@ -3688,18 +3620,6 @@ impl App {
     }
 
     fn activate(&mut self, control: Control) {
-        #[cfg(target_os = "windows")]
-        if let Some(native_webview) = &self.native_webview {
-            match control {
-                Control::Back => native_webview.back(),
-                Control::Forward => native_webview.forward(),
-                Control::Reload => native_webview.reload(),
-                _ => {}
-            }
-            if matches!(control, Control::Back | Control::Forward | Control::Reload) {
-                return;
-            }
-        }
         match control {
             Control::Back | Control::Forward => {
                 if let Some(address) = self.history_target(control) {
@@ -3799,11 +3719,7 @@ impl App {
             || self.tab.page_source.is_some()
             || self.tab.elements.is_some();
         let page_size_changed = self.tab.page.as_ref().map(|(size, _)| *size) != card_size;
-        #[cfg(target_os = "windows")]
-        let native_page_active = self.native_webview.is_some();
-        #[cfg(not(target_os = "windows"))]
-        let native_page_active = false;
-        if page_size_changed && !native_page_active {
+        if page_size_changed {
             let animation_clock = *self.tab.animation_clock.get_or_insert_with(Instant::now);
             // Painting never runs the page script: evaluation joins the JS
             // engine thread, and doing that inside this draw leaves `alert`
@@ -4349,11 +4265,18 @@ impl App {
         let card =
             toolbar::page_rect_with_find(size.width, size.height, scale, self.tab.find.is_some())?;
         let page_scale = scale * self.tab.page_zoom;
-        layout.hit_test(
+        let point = (
             ((x * scale - card.x as f64) / page_scale) as f32,
             ((y * scale - card.y as f64) / page_scale) as f32,
-            self.tab.scroll_y,
-        )
+        );
+        let hit = layout.hit_test(point.0, point.1, self.tab.scroll_y);
+        if hit.is_some_and(|node| layout.is_focusable(node)) {
+            hit
+        } else {
+            layout
+                .focusable_hit_test(point.0, point.1, self.tab.scroll_y)
+                .or(hit)
+        }
     }
 
     /// Whether `(x, y)` is over the document rather than the toolbar.
@@ -4432,22 +4355,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.set_system_appearance(theme);
             if self.platform.initial_url != "byui://welcome" {
                 let initial_url = self.platform.initial_url;
-                #[cfg(target_os = "windows")]
-                {
-                    self.native_webview =
-                        crate::windows_webview::NativeWebView::new(&window, initial_url);
-                    if self.native_webview.is_some() {
-                        self.tab.address = initial_url.to_owned();
-                        self.tab.address_before_edit = self.tab.address.clone();
-                        self.tab.browser_state.record_visit(initial_url);
-                        self.tabs.update_url(self.tab.id, initial_url);
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                if self.native_webview.is_none() {
-                    self.start_navigation(initial_url);
-                }
-                #[cfg(not(target_os = "windows"))]
                 self.start_navigation(initial_url);
             } else {
                 // Materialize the built-in home page during startup. This
@@ -4757,12 +4664,6 @@ impl ApplicationHandler<UserEvent> for App {
                     self.dismiss_site_info();
                 }
                 self.resize_elements();
-                #[cfg(target_os = "windows")]
-                if let Some(native_webview) = &self.native_webview
-                    && let Some(window) = &self.window
-                {
-                    native_webview.resize(window);
-                }
                 self.reveal_active_tab();
                 self.refresh_hover();
                 self.redraw();

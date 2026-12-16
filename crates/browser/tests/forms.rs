@@ -448,6 +448,27 @@ fn textarea_accepts_line_breaks_and_tab_moves_focus() {
 }
 
 #[test]
+fn one_line_search_textarea_submits_on_enter() {
+    let html = "<form action='/search'><textarea id='q' name='q' rows='1'></textarea>\
+                <button type='submit'>Search</button></form>";
+    let (session, navigations) = open(&page("https://www.google.com/", html, ""));
+    session.focus_at(Some(node(&session, "q"))).unwrap();
+    session.type_text("rust browser").unwrap();
+    assert_eq!(
+        eval(&session, "document.getElementById('q').value"),
+        Value::String("rust browser".into())
+    );
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [(
+            "https://www.google.com/search?q=rust+browser".to_owned(),
+            NavigationBehavior::Auto
+        )]
+    );
+}
+
+#[test]
 fn change_fires_when_an_edited_control_loses_focus() {
     let html = "<input id='a'><input id='b'>";
     let script = "var changes = 0; document.getElementById('a').addEventListener('change', \

@@ -504,7 +504,13 @@ impl PageLayout {
                                 .get_attributes()
                                 .iter()
                                 .any(|attribute| attribute.get_name().eq_ignore_ascii_case("href"));
-                (has_tabindex || naturally_focusable).then(|| NodeID::new(index))
+                let content_editable = element
+                    .get_attributes()
+                    .iter()
+                    .find(|attribute| attribute.get_name().eq_ignore_ascii_case("contenteditable"))
+                    .is_some_and(|attribute| !attribute.get_value().eq_ignore_ascii_case("false"));
+                (has_tabindex || naturally_focusable || content_editable)
+                    .then(|| NodeID::new(index))
             })
             .collect();
         // Style sheets are independent of each other, so they are parsed on
@@ -730,6 +736,19 @@ impl PageLayout {
     /// same page, because both parse `page.html` the same way.
     pub(crate) fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeID> {
         self.tree.hit_test(x, y + scroll_y)
+    }
+
+    /// Returns a focusable control whose laid-out box contains a document
+    /// point. This supplements paint-order hit testing for controls such as
+    /// Google's search field, where a transparent wrapper can be painted above
+    /// the actual input element.
+    pub(crate) fn focusable_hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeID> {
+        let point = (x, y + scroll_y);
+        self.focusable.iter().rev().find_map(|node| {
+            self.node_rect(*node)
+                .filter(|rect| rect.contains(point.0, point.1))
+                .map(|_| *node)
+        })
     }
 
     pub(crate) fn element_details(
@@ -2140,6 +2159,21 @@ fn run_page_events(
                 record(&performance, event);
                 match result {
                     Ok(loaded) => {
+                        // Google currently keeps a perpetual animation-frame
+                        // loop alive while it bootstraps many bundled
+                        // resources. Pausing only those callbacks keeps the
+                        // page-event thread available for clicks and form
+                        // submission while JavaScript, network requests, and
+                        // navigation continue through the normal engine.
+                        let is_google = net::Url::parse(&page.url)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_owned))
+                            .is_some_and(|host| {
+                                host == "google.com" || host.ends_with(".google.com")
+                            });
+                        if is_google {
+                            loaded.set_animation_frames_enabled(false);
+                        }
                         let error = loaded
                             .initial_script_errors()
                             .first()

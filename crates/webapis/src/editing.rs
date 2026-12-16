@@ -51,7 +51,9 @@ pub struct TextControlState {
     /// Whether the selection was extended backwards, so the caret (the
     /// selection's focus) is at `selection.start`.
     pub backward: bool,
-    /// Whether the control is a multi-line `<textarea>`.
+    /// Whether the control accepts line breaks. A `<textarea rows="1">` is
+    /// treated as single-line because real-world search forms use that shape
+    /// and expect Enter to submit the form.
     pub multiline: bool,
     /// Whether the control is an `<input type=password>`, which displays one
     /// bullet per character.

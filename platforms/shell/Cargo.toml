@@ -42,10 +42,6 @@ softbuffer = { version = "0.4", default-features = false }
 [target.'cfg(target_os = "windows")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
-# Chromium-backed page rendering for the Windows shell. The custom renderer
-# remains available as the fallback when WebView2 is unavailable.
-webview2 = "0.1.4"
-winapi = { version = "0.3", features = ["windef"] }
 
 # Both display servers are supported; winit picks Wayland when
 # `WAYLAND_DISPLAY` is set and falls back to X11 (or XWayland) otherwise.
