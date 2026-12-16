@@ -432,6 +432,8 @@ enum FunctionKind {
     },
 }
 
+const FUNCTION_PROTOTYPE_KEY: &str = "@@functionPrototype";
+
 impl Function {
     /// Creates a tree-walk script function. Every script function gets a
     /// fresh `prototype` object whose `constructor` refers back to it without
@@ -680,6 +682,13 @@ impl Function {
         }
     }
 
+    /// Deletes an own property from the function, honoring its descriptor.
+    pub(crate) fn delete_own(&self, key: &str) -> JsResult<bool> {
+        self.property_table()
+            .expect("all function kinds have an own property table")
+            .delete_own(key)
+    }
+
     /// The own property table of a function, shared with the function.
     pub(crate) fn property_table(&self) -> Option<Object> {
         match &*self.0 {
@@ -687,6 +696,25 @@ impl Function {
             | FunctionKind::Host { properties, .. }
             | FunctionKind::Script { properties, .. } => Some(properties.clone()),
         }
+    }
+
+    /// Sets the internal prototype used for static function inheritance.
+    pub(crate) fn set_function_prototype(&self, prototype: Option<Value>) {
+        if let Some(table) = self.property_table() {
+            match prototype {
+                Some(prototype) => {
+                    table.set(FUNCTION_PROTOTYPE_KEY, prototype);
+                    table.set_enumerable(FUNCTION_PROTOTYPE_KEY, false);
+                }
+                None => table.remove(FUNCTION_PROTOTYPE_KEY),
+            }
+        }
+    }
+
+    /// Returns an explicit static prototype installed on this function.
+    pub(crate) fn function_prototype(&self) -> Option<Value> {
+        self.property_table()
+            .and_then(|table| table.get_own(FUNCTION_PROTOTYPE_KEY))
     }
 
     /// Returns whether this is a host (Rust) function that is not the result
@@ -1136,9 +1164,12 @@ impl GlobalState {
     pub(crate) fn bytecode_load(&self, name: &str) -> JsResult<Value> {
         if self.lexical.lock_scope().bindings.contains_key(name) {
             read(&self.lexical, name)
-        } else if self.object.lock_scope().bindings.contains_key(name) {
-            read(&self.object, name)
         } else if let Some(value) = self.global_property(name)? {
+            // Browser globals are properties of Window. A page may replace a
+            // constructor through `globalThis.name = value`; that replacement
+            // must be observed by later unqualified reads of `name` too.
+            // Prefer the live global-object property over the initial host
+            // binding so polyfills cannot mix two constructor/prototype pairs.
             Ok(value)
         } else {
             read(&self.object, name)
@@ -1181,8 +1212,27 @@ impl GlobalState {
         if self.lexical.lock_scope().bindings.contains_key(name) {
             assign(&self.lexical, name, value.clone())?;
         } else if self.object.lock_scope().bindings.contains_key(name) {
+            let (host, has_setter) = {
+                let object = self.object.lock_scope();
+                let binding = object
+                    .bindings
+                    .get(name)
+                    .expect("binding existence was checked above");
+                (binding.host, binding.setter.is_some())
+            };
             assign(&self.object, name, value.clone())?;
-            self.mirror_var(name, &value);
+            if host {
+                // Browser globals are ordinary properties of Window as well
+                // as VM bindings. A page may replace a host-provided global
+                // (core-js does this when installing a URL polyfill), so keep
+                // the Window property in sync with the assigned binding. Host
+                // setters already update their backing property themselves.
+                if !has_setter && let Some(global) = self.global_object() {
+                    global.set_property(name.to_owned(), value.clone())?;
+                }
+            } else {
+                self.mirror_var(name, &value);
+            }
         } else if let Some(global) = self.global_object()
             && global.get_property(name)?.is_some()
         {

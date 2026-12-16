@@ -156,7 +156,8 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
     });
     if let [Some(node), Some(node_list), Some(element), Some(doc)] = existing {
         let interfaces = crate::dom_interfaces::register(realm, &node, &element, &doc)?;
-        return finish_registration(document, node, node_list, element, doc, interfaces);
+        finish_registration(document, node, node_list, element, doc, interfaces)?;
+        return register_dom_implementation(realm, document);
     }
     let event_target = event_target_prototype(realm)?;
     let prototype = Object::with_prototype(Some(event_target.clone()));
@@ -235,7 +236,8 @@ pub(crate) fn register(realm: &mut Realm, document: &SharedDocument) -> JsResult
         element,
         doc_prototype,
         interfaces,
-    )
+    )?;
+    register_dom_implementation(realm, document)
 }
 
 /// Returns the realm's `EventTarget.prototype`, registering the
@@ -345,6 +347,7 @@ pub(crate) fn event_target_prototype(realm: &mut Realm) -> JsResult<Object> {
 /// an XML document, and `createDocumentType()` returns a plain object.
 fn install_implementation(document_object: &Object, document: &SharedDocument) {
     let implementation = Object::new();
+    let prototype = Object::new();
     let create = |document: SharedDocument, html: bool| {
         Arc::new(move |arguments: &[Value]| {
             let (bindings, evaluator) = {
@@ -378,9 +381,9 @@ fn install_implementation(document_object: &Object, document: &SharedDocument) {
             )
         }) as js::HostFunction
     };
-    implementation.set_method("createHTMLDocument", create(document.clone(), true));
-    implementation.set_method("createDocument", create(document.clone(), false));
-    implementation.set_method(
+    prototype.set_method("createHTMLDocument", create(document.clone(), true));
+    prototype.set_method("createDocument", create(document.clone(), false));
+    prototype.set_method(
         "createDocumentType",
         Arc::new(|arguments| {
             let doctype = Object::new();
@@ -392,8 +395,51 @@ fn install_implementation(document_object: &Object, document: &SharedDocument) {
             Ok(Value::Object(doctype))
         }),
     );
-    implementation.set_method("hasFeature", Arc::new(|_| Ok(Value::Boolean(true))));
+    prototype.set_method("hasFeature", Arc::new(|_| Ok(Value::Boolean(true))));
+    implementation.set_prototype(Some(prototype));
     document_object.set_read_only("implementation", Value::Object(implementation));
+}
+
+/// Exposes the `DOMImplementation` constructor and connects it to the
+/// implementation object returned by `document.implementation`.
+fn register_dom_implementation(realm: &mut Realm, document: &SharedDocument) -> JsResult<()> {
+    let implementation = document
+        .lock()
+        .unwrap()
+        .script_bindings()
+        .ok_or_else(|| exception("InvalidStateError", "document bindings are unavailable"))?
+        .document
+        .get("implementation")
+        .and_then(|value| match value {
+            Value::Object(object) => Some(object),
+            _ => None,
+        })
+        .ok_or_else(|| exception("InvalidStateError", "DOM implementation is unavailable"))?;
+    let prototype = implementation.prototype().ok_or_else(|| {
+        exception(
+            "InvalidStateError",
+            "DOM implementation prototype is unavailable",
+        )
+    })?;
+    let constructor_prototype = prototype.clone();
+    let constructor = Function::from_host_constructor(
+        "DOMImplementation",
+        {
+            let prototype = constructor_prototype.clone();
+            Arc::new(move |_| {
+                Ok(Value::Object(Object::with_prototype(Some(
+                    prototype.clone(),
+                ))))
+            })
+        },
+        Arc::new(move |_| {
+            Ok(Value::Object(Object::with_prototype(Some(
+                constructor_prototype.clone(),
+            ))))
+        }),
+    );
+    crate::interfaces::attach(&constructor, &prototype);
+    crate::interfaces::expose(realm, "DOMImplementation", Value::Function(constructor))
 }
 
 fn finish_registration(
@@ -2219,6 +2265,12 @@ mod implementation_tests {
                   seen, document.implementation.hasFeature()].join()"
             ),
             Ok(Value::String("t,true,true,object,true".into()))
+        );
+        assert_eq!(
+            realm.evaluate_script(
+                "[typeof DOMImplementation, document.implementation instanceof DOMImplementation, new DOMImplementation() instanceof DOMImplementation].join()"
+            ),
+            Ok(Value::String("function,true,true".into()))
         );
     }
 }

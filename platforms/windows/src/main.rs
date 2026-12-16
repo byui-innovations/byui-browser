@@ -9,6 +9,8 @@
 #[cfg(target_os = "windows")]
 fn main() {
     browser_shell::run(browser_shell::Platform {
+        // Start on the built-in BYUI Browser home page.
+        initial_url: "byui://welcome",
         // Keep the native Windows titlebar and frame. Windows supplies the
         // native titlebar and resize borders; the callback below makes the
         // Windows 11 corner policy explicit for restored and maximized states.
@@ -25,6 +27,14 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn windows_window_created(window: &winit::window::Window) {
+    window.set_title("BYUI Browser");
+    // Start inside the primary work area in case a previous run stored an
+    // off-screen native position. The user can move or maximize it normally
+    // after launch.
+    window.set_outer_position(winit::dpi::PhysicalPosition::new(80, 80));
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.focus_window();
     sync_windows_chrome(window);
 }
 

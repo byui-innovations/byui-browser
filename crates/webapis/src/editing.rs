@@ -51,7 +51,9 @@ pub struct TextControlState {
     /// Whether the selection was extended backwards, so the caret (the
     /// selection's focus) is at `selection.start`.
     pub backward: bool,
-    /// Whether the control is a multi-line `<textarea>`.
+    /// Whether the control accepts line breaks. A `<textarea rows="1">` is
+    /// treated as single-line because real-world search forms use that shape
+    /// and expect Enter to submit the form.
     pub multiline: bool,
     /// Whether the control is an `<input type=password>`, which displays one
     /// bullet per character.
@@ -166,6 +168,44 @@ pub fn text_control_state(
 /// control.
 pub fn focused_text_control(document: &Arc<Mutex<Document>>) -> Option<TextControlState> {
     text_control_state(document, focused_element(document)?)
+}
+
+/// Returns whether a textarea is being used as a one-line form search field.
+/// Modern search pages (including Google) use `rows="1"` plus a keydown
+/// listener to make a textarea submit on Enter. If that listener cannot run,
+/// preserving the browser's useful one-line search behavior is preferable to
+/// inserting an invisible newline and making the search appear dead.
+pub fn is_single_row_textarea(document: &Arc<Mutex<Document>>, node: NodeID) -> bool {
+    let locked = document.lock().unwrap();
+    let Some(source) = locked.html_document() else {
+        return false;
+    };
+    let Some(html::NodeKind::Element(element)) =
+        source.get_node(node).map(|entry| entry.get_kind())
+    else {
+        return false;
+    };
+    if element.get_name() != "textarea"
+        || element
+            .get_attribute("rows".into())
+            .and_then(|value| value.get_value().parse::<usize>().ok())
+            != Some(1)
+    {
+        return false;
+    }
+    let mut parent = source.get_node(node).and_then(|entry| entry.get_parent());
+    while let Some(current) = parent {
+        if source
+            .get_node(current)
+            .is_some_and(|entry| matches!(entry.get_kind(), html::NodeKind::Element(element) if element.get_name() == "form"))
+        {
+            return true;
+        }
+        parent = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent());
+    }
+    false
 }
 
 /// Moves focus for a pointer press on `node` (a layout hit test).

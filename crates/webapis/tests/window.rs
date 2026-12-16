@@ -10,6 +10,174 @@ use webapis::{
 };
 
 #[test]
+fn window_exposes_the_same_math_object_as_the_global_realm() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "globalThis.Math === Math && window.Math === Math &&\
+             Function('return this')() === window",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn url_constructors_and_instances_share_the_window_realm() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "URL === window.URL && URLSearchParams === window.URLSearchParams &&\
+             new URL('https://example.test/?a=1').searchParams instanceof URLSearchParams &&\
+             new URLSearchParams('a=1') instanceof URLSearchParams",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn window_realm_exposes_core_js_url_probe_and_date() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+    assert_eq!(
+        realm.evaluate_script(
+            "typeof Date + '|' + (!function () { try { var e = new URL('b?a=1&b=2&c=3', 'http://a'), t = e.searchParams, n = ''; e.pathname = 'c%20d'; t.forEach(function (v, k) { t.delete('b'); n += k + v; }); return !e.toJSON || !t.sort || e.href !== 'http://a/c%20d?a=1&c=3' || t.get('c') !== '3' || String(new URLSearchParams('?a=1')) !== 'a=1' || !t[Symbol.iterator] || new URL('https://a@b').username !== 'a' || new URLSearchParams(new URLSearchParams('a=b')).get('a') !== 'b' || new URL('http://тест').host !== 'xn--e1aybc' || new URL('http://a#б').hash !== '#%D0%B1' || n !== 'a1c3' || new URL('http://x', void 0).host !== 'x'; } catch (error) { return true; } }())"
+        ),
+        Ok(Value::String("function|true".into()))
+    );
+}
+
+#[test]
+fn window_global_constructor_replacement_stays_coherent() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+    assert_eq!(
+        realm.evaluate_script(
+            "var Replacement = function Replacement() {};\
+             Object.defineProperty(window, 'URLSearchParams', { value: Replacement, writable: true, configurable: true });\
+             URLSearchParams === Replacement && window.URLSearchParams === Replacement",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn global_object_keeps_core_js_style_shared_state_between_scripts() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    realm
+        .evaluate_script(
+            "Object.defineProperty(globalThis, '__core_js_shared__', { value: {}, configurable: true });\
+             globalThis.__core_js_shared__.state = new WeakMap();\
+             globalThis.__core_js_shared__.state.set(globalThis, { type: 'Window' });",
+        )
+        .unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "globalThis.__core_js_shared__.state.get(globalThis).type === 'Window' &&\
+             globalThis.__core_js_shared__ === window.__core_js_shared__ &&\
+             globalThis.WeakMap === WeakMap && window.WeakMap === WeakMap",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn url_search_params_rejects_the_prototype_as_a_receiver_inside_try_catch() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var rejected = false;\
+             try { URLSearchParams.prototype.get.call(URLSearchParams.prototype, 'x'); }\
+             catch (error) { rejected = /Incompatible receiver|Illegal invocation/.test(String(error)); }\
+             rejected && new URLSearchParams('x=1').get('x') === '1'",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn script_constructor_state_survives_prototype_method_calls() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var state = new WeakMap();\
+             function URLPolyfill() { state.set(this, { type: 'URL' }); }\
+             URLPolyfill.prototype.href = function() {\
+                 var record = state.get(this);\
+                 if (!record || record.type !== 'URL') throw new TypeError('URL required');\
+                 return 'ok';\
+             };\
+             new URLPolyfill().href()",
+        ),
+        Ok(Value::String("ok".into()))
+    );
+}
+
+#[test]
+fn script_constructor_state_survives_accessor_getters() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var state = new WeakMap();\
+             function URLPolyfill() { state.set(this, { type: 'URL' }); }\
+             Object.defineProperty(URLPolyfill.prototype, 'href', {\
+                 configurable: true, get: function() {\
+                     var record = state.get(this);\
+                     if (!record || record.type !== 'URL') throw new TypeError('URL required');\
+                     return 'ok';\
+                 }\
+             });\
+             new URLPolyfill().href",
+        ),
+        Ok(Value::String("ok".into()))
+    );
+}
+
+#[test]
+fn script_can_replace_url_globals_for_polyfills() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var replacement = function URL() {}; URL = replacement;\
+             window.URL === replacement && globalThis.URL === replacement && URL === replacement",
+        ),
+        Ok(Value::Boolean(true))
+    );
+}
+
+#[test]
+fn script_can_replace_url_search_params_globals_without_split_realm() {
+    let mut realm = Realm::new();
+    register_window_with_url(&mut realm, "https://example.test/page").unwrap();
+
+    assert_eq!(
+        realm.evaluate_script(
+            "var replacement = function URLSearchParams() {};\
+             replacement.prototype.marker = true;\
+             URLSearchParams = replacement;\
+             [URLSearchParams === replacement, window.URLSearchParams === replacement,\
+              URLSearchParams.prototype === window.URLSearchParams.prototype,\
+              URLSearchParams.prototype.marker].join('|')",
+        ),
+        Ok(Value::String("true|true|true|true".into()))
+    );
+}
+
+#[test]
 fn beforeunload_handler_cancels_with_return_value_and_preserves_event_semantics() {
     let mut realm = Realm::new();
     let window =

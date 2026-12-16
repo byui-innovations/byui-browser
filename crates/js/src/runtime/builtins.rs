@@ -16,9 +16,13 @@ pub(super) fn install(state: &super::GlobalState) {
     state.install_host("Uint8Array", Value::Function(uint8_array_constructor()));
     for name in [
         "Int8Array",
-        "Uint16Array",
-        "Uint32Array",
         "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
     ] {
         state.install_host(name, Value::Function(typed_array_constructor(name)));
     }
@@ -80,22 +84,12 @@ fn reflect_namespace() -> Object {
                 ));
             };
             let this = args.get(1).cloned().unwrap_or(Value::Undefined);
-            let arguments: Vec<Value> = match args.get(2) {
-                Some(Value::Array(list) | Value::Object(list)) => {
-                    let length = match list.get("length") {
-                        Some(Value::Number(length)) if length > 0.0 => length as usize,
-                        _ => 0,
-                    };
-                    (0..length)
-                        .map(|index| list.get(&index.to_string()).unwrap_or(Value::Undefined))
-                        .collect()
-                }
-                _ => {
-                    return Err(super::intrinsics::type_error(
+            let arguments =
+                super::function_builtins::apply_arguments(args.get(2)).map_err(|_| {
+                    super::intrinsics::type_error(
                         "Reflect.apply argumentsList must be an array-like object",
-                    ));
-                }
-            };
+                    )
+                })?;
             super::intrinsics::call_function(target, this, &arguments)
         }),
     );
@@ -275,11 +269,15 @@ pub(crate) fn value(name: &str) -> Option<Value> {
         "ArrayBuffer" => Some(Value::Function(array_buffer_constructor())),
         "Uint8Array" => Some(Value::Function(uint8_array_constructor())),
         "Int8Array" => Some(Value::Function(typed_array_constructor("Int8Array"))),
-        "Uint16Array" => Some(Value::Function(typed_array_constructor("Uint16Array"))),
-        "Uint32Array" => Some(Value::Function(typed_array_constructor("Uint32Array"))),
         "Uint8ClampedArray" => Some(Value::Function(typed_array_constructor(
             "Uint8ClampedArray",
         ))),
+        "Int16Array" => Some(Value::Function(typed_array_constructor("Int16Array"))),
+        "Uint16Array" => Some(Value::Function(typed_array_constructor("Uint16Array"))),
+        "Int32Array" => Some(Value::Function(typed_array_constructor("Int32Array"))),
+        "Uint32Array" => Some(Value::Function(typed_array_constructor("Uint32Array"))),
+        "Float32Array" => Some(Value::Function(typed_array_constructor("Float32Array"))),
+        "Float64Array" => Some(Value::Function(typed_array_constructor("Float64Array"))),
         "TextEncoder" => Some(Value::Function(text_encoder_constructor())),
         "Reflect" => Some(Value::Object(reflect_namespace())),
         "globalThis" => Some(Value::Object(standalone_global_this())),
@@ -372,8 +370,11 @@ fn typed_array_constructor(name: &'static str) -> Function {
                 _ => 0,
             };
             let bytes_per_element = match name {
+                "Int16Array" => 2,
                 "Uint16Array" => 2,
+                "Int32Array" | "Float32Array" => 4,
                 "Uint32Array" => 4,
+                "Float64Array" => 8,
                 _ => 1,
             };
             let data = Arc::new(Mutex::new(vec![0.0; count]));
@@ -440,9 +441,13 @@ fn convert_typed(name: &str, number: f64) -> f64 {
     }
     match name {
         "Int8Array" => (number as i64 as i8) as f64,
+        "Int16Array" => (number as i64 as i16) as f64,
+        "Int32Array" => (number as i64 as i32) as f64,
         "Uint16Array" => number.rem_euclid(65536.0).trunc(),
         "Uint32Array" => number.rem_euclid(4294967296.0).trunc(),
         "Uint8ClampedArray" => number.round_ties_even().clamp(0.0, 255.0),
+        "Float32Array" => (number as f32) as f64,
+        "Float64Array" => number,
         _ => number.rem_euclid(256.0).trunc(),
     }
 }

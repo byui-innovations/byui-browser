@@ -119,6 +119,50 @@ fn serialize(entries: &[(String, String)]) -> String {
         .join("&")
 }
 
+/// Decodes percent-encoded decimal digits in the authority of special URLs.
+///
+/// WHATWG URL parsing decodes these digits before recognizing an IPv4 host
+/// (`127.0.0.%31` is `127.0.0.1`). The `url` crate rejects that form before
+/// canonicalizing it, which makes feature detection in real-world bundles
+/// incorrectly replace an otherwise usable native URL implementation.
+fn normalize_encoded_ipv4_host(input: &str) -> String {
+    let Some(scheme_end) = input.find("://") else {
+        return input.to_owned();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = input[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(input.len(), |offset| authority_start + offset);
+    let authority = &input[authority_start..authority_end];
+    let host_start = authority.rfind('@').map_or(0, |offset| offset + 1);
+    let host = &authority[host_start..];
+    if !host.contains('.') || !host.chars().any(|character| character == '%') {
+        return input.to_owned();
+    }
+    let mut normalized = input.to_owned();
+    let mut replacement = String::with_capacity(host.len());
+    let bytes = host.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = bytes[index + 1];
+            let low = bytes[index + 2];
+            if high == b'3' && low.is_ascii_digit() {
+                replacement.push(char::from(low));
+                index += 3;
+                continue;
+            }
+        }
+        replacement.push(char::from(bytes[index]));
+        index += 1;
+    }
+    if replacement == host {
+        return input.to_owned();
+    }
+    normalized.replace_range(authority_start + host_start..authority_end, &replacement);
+    normalized
+}
+
 /// Reads the elements of an array-like value.
 fn list_items(list: &Object) -> Vec<Value> {
     let length = match list.get("length") {
@@ -385,12 +429,23 @@ fn build_params_prototype() -> Object {
             };
             let this = js::runtime::host_this();
             let receiver = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-            let entries = state.entries.lock().unwrap().clone();
-            for (name, value) in entries {
+            // URLSearchParams.forEach observes the live list. In particular,
+            // deleting a later entry from the callback must prevent that
+            // entry from being visited, while appending may add work to the
+            // end of the iteration.
+            let mut index = 0;
+            loop {
+                // Do not keep the entries lock while invoking page JavaScript:
+                // the callback is allowed to mutate this URLSearchParams.
+                let Some((name, value)) = ({ state.entries.lock().unwrap().get(index).cloned() })
+                else {
+                    break;
+                };
                 callback.call_with_this(
                     receiver.clone(),
                     &[Value::String(value), Value::String(name), this.clone()],
                 )?;
+                index += 1;
             }
             Ok(Value::Undefined)
         }),
@@ -629,10 +684,10 @@ fn build_url_prototype() -> Object {
 
 /// Parses `input` against an optional `base`, as `new URL(input, base)`.
 fn parse(input: &Value, base: Option<&Value>) -> Result<Url, String> {
-    let input = input.to_string();
+    let input = normalize_encoded_ipv4_host(&input.to_string());
     match base {
         None | Some(Value::Undefined) => Url::parse(&input).map_err(|error| error.to_string()),
-        Some(base) => Url::parse(&base.to_string())
+        Some(base) => Url::parse(&normalize_encoded_ipv4_host(&base.to_string()))
             .and_then(|base| base.join(&input))
             .map_err(|error| error.to_string()),
     }
@@ -652,9 +707,16 @@ fn new_url(url: Url) -> Object {
     object
 }
 
-/// Registers `URL` and `URLSearchParams` as realm globals and `window`
+/// Registers the native URL interfaces as realm globals and `window`
 /// properties.
-pub(crate) fn register(realm: &mut Realm) -> JsResult<()> {
+///
+/// Callers may independently omit either interface when a page supplies a
+/// compatibility implementation.
+pub(crate) fn register(
+    realm: &mut Realm,
+    expose_native_url: bool,
+    expose_native_search_params: bool,
+) -> JsResult<()> {
     let url_constructor = Function::from_host_constructor(
         "URL",
         Arc::new(|_| {
@@ -672,6 +734,9 @@ pub(crate) fn register(realm: &mut Realm) -> JsResult<()> {
         }),
     );
     interfaces::attach(&url_constructor, &url_prototype());
+    let url_prototype_object = url_prototype();
+    url_prototype_object.set("constructor", Value::Function(url_constructor.clone()));
+    url_prototype_object.set_enumerable("constructor", false);
     url_constructor.set_own_property(
         "canParse",
         Value::Function(Function::from_host(
@@ -726,13 +791,20 @@ pub(crate) fn register(realm: &mut Realm) -> JsResult<()> {
             )))
         }),
     );
-    interfaces::attach(&params_constructor, &params_prototype());
-    interfaces::expose(realm, "URL", Value::Function(url_constructor))?;
-    interfaces::expose(
-        realm,
-        "URLSearchParams",
-        Value::Function(params_constructor),
-    )?;
+    let params_prototype_object = params_prototype();
+    interfaces::attach(&params_constructor, &params_prototype_object);
+    params_prototype_object.set("constructor", Value::Function(params_constructor.clone()));
+    params_prototype_object.set_enumerable("constructor", false);
+    if expose_native_url {
+        interfaces::expose(realm, "URL", Value::Function(url_constructor))?;
+    }
+    if expose_native_search_params {
+        interfaces::expose(
+            realm,
+            "URLSearchParams",
+            Value::Function(params_constructor),
+        )?;
+    }
     Ok(())
 }
 
@@ -742,7 +814,7 @@ mod tests {
 
     fn eval(source: &str) -> Value {
         let mut realm = Realm::new();
-        super::register(&mut realm).unwrap();
+        super::register(&mut realm, true, true).unwrap();
         realm.evaluate_script(source).unwrap()
     }
 
@@ -788,6 +860,131 @@ mod tests {
                   r.toString(), p.has('b', '9'), [...new URLSearchParams('m=1')][0].join('=')].join('|')"
             ),
             Value::String("b2a1b3|bab|b=9|1|vw|x=1&y=a%26b|true|m=1".into())
+        );
+    }
+
+    #[test]
+    fn search_params_for_each_observes_live_mutations() {
+        assert_eq!(
+            eval(
+                "var p = new URLSearchParams('a=1&b=2&c=3'); var seen = '';\
+                 p.forEach(function (value, name) { p.delete('b'); seen += name + value; }); seen"
+            ),
+            Value::String("a1c3".into())
+        );
+    }
+
+    #[test]
+    fn url_constructor_compatibility_probe() {
+        assert_eq!(
+            eval(
+                "var e = new URL('b?a=1&b=2&c=3', 'http://a');\
+                 var t = e.searchParams; var s = new URLSearchParams('a=1&a=2&b=3');\
+                 var i = ''; e.pathname = 'c%20d';\
+                 t.forEach(function (value, name) { t.delete('b'); i += name + value; });\
+                 s.delete('a', 2); s.delete('b', void 0);\
+                 [e.href, t.get('c'), String(new URLSearchParams('?a=1')),\
+                  t.size, typeof t.sort, typeof t[Symbol.iterator], i, s.has('a', 1), s.has('a', 2),\
+                  s.has('b', void 0), new URL('https://a@b').username,\
+                  new URL('http://тест').host, new URL('http://a#б').hash,\
+                  new URLSearchParams(new URLSearchParams('a=b')).get('a'),\
+                  new URL('http://x', void 0).host].join('|')"
+            ),
+            Value::String(
+                "http://a/c%20d?a=1&c=3|3|a=1|2|function|function|a1c3|true|false|false|a|xn--e1aybc|#%D0%B1|b|x"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn url_prototypes_expose_their_constructors() {
+        assert_eq!(
+            eval(
+                "var u = new URL('https://example.test/'); var p = u.searchParams;\
+                 [typeof URL.prototype.constructor, URL.prototype.constructor.name,\
+                  typeof URLSearchParams.prototype.constructor, URLSearchParams.prototype.constructor.name,\
+                  typeof p.constructor, p.constructor.name].join('|')"
+            ),
+            Value::String("function|URL|function|URLSearchParams|function|URLSearchParams".into())
+        );
+    }
+
+    #[test]
+    fn url_constructor_detection_matches_core_js() {
+        assert_eq!(
+            eval(
+                "var e = new URL('b?a=1&b=2&c=3', 'http://a'); var t = e.searchParams;\
+                 var s = new URLSearchParams('a=1&a=2&b=3'); var i = ''; e.pathname = 'c%20d';\
+                 t.forEach(function (value, name) { t.delete('b'); i += name + value; });\
+                 s.delete('a', 2); s.delete('b', void 0);\
+                 [e.toJSON, t.size, t.sort, t[Symbol.iterator], e.href, t.get('c'),\
+                  String(new URLSearchParams('?a=1')), s.has('a', 1), s.has('a', 2),\
+                  s.has('a', void 0), s.has('b', void 0), new URL('https://a@b').username,\
+                  new URLSearchParams(new URLSearchParams('a=b')).get('a'),\
+                  new URL('http://тест').host, new URL('http://a#б').hash, i,\
+                  new URL('http://x', void 0).host].join('|')"
+            ),
+            Value::String(
+                "function toJSON() { [native code] }|2|function sort() { [native code] }|function @@iterator() { [native code] }|http://a/c%20d?a=1&c=3|3|a=1|true|false|true|false|a|b|xn--e1aybc|#%D0%B1|a1c3|x".into()
+            )
+        );
+    }
+
+    #[test]
+    fn core_js_url_feature_detection_is_true() {
+        assert_eq!(
+            eval(
+                "var e = new URL('b?a=1&b=2&c=3', 'http://a'); var t = e.searchParams; var n = '';\
+                 e.pathname = 'c%20d'; t.forEach(function (value, name) { t.delete('b'); n += name + value; });\
+                 (!e.toJSON || !t.sort || e.href !== 'http://a/c%20d?a=1&c=3' || t.get('c') !== '3' ||\
+                  String(new URLSearchParams('?a=1')) !== 'a=1' || !t[Symbol.iterator] ||\
+                  new URL('https://a@b').username !== 'a' ||\
+                  new URLSearchParams(new URLSearchParams('a=b')).get('a') !== 'b' ||\
+                  new URL('http://тест').host !== 'xn--e1aybc' || new URL('http://a#б').hash !== '#%D0%B1' ||\
+                  n !== 'a1c3' || new URL('http://x', void 0).host !== 'x')"
+            ),
+            Value::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn url_decodes_percent_encoded_ipv4_digits() {
+        assert_eq!(
+            eval("new URL('http://127.0.0.%31').host"),
+            Value::String("127.0.0.1".into())
+        );
+    }
+
+    #[test]
+    fn url_methods_keep_the_receiver_through_call_and_apply() {
+        assert_eq!(
+            eval(
+                "var u = new URL('https://example.test/?q=one');\
+                 var p = u.searchParams;\
+                 [URL.prototype.toString.call(u),\
+                  URLSearchParams.prototype.get.call(p, 'q'),\
+                  URLSearchParams.prototype.toString.apply(p, [])].join('|')"
+            ),
+            Value::String("https://example.test/?q=one|one|q=one".into())
+        );
+    }
+
+    #[test]
+    fn url_search_params_methods_keep_receiver_through_detached_calls() {
+        assert_eq!(
+            eval(
+                "var u = new URL('https://example.test/?a=1&b=2'); var p = u.searchParams;\
+                 var seen = '';\
+                 URLSearchParams.prototype.forEach.call(p, function (value, name) {\
+                   seen += name + value;\
+                 });\
+                 [seen, URL.prototype.toString.call(u),\
+                  Object.getOwnPropertyDescriptor(URL.prototype, 'href').get.call(u)].join('|')"
+            ),
+            Value::String(
+                "a1b2|https://example.test/?a=1&b=2|https://example.test/?a=1&b=2".into()
+            )
         );
     }
 }

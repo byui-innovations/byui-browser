@@ -43,3 +43,25 @@ fn random_uuid_has_version_four_and_rfc_variant_bits() {
     assert_eq!(uuid.as_bytes()[14], b'4');
     assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
 }
+
+#[test]
+fn subtle_digest_supports_sha256_for_pkce() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+
+    realm
+        .evaluate_script(
+            "var digestOk = false; crypto.subtle.digest('SHA-256', [97, 98, 99])\
+             .then(function (bytes) { digestOk = bytes.length === 32 && bytes[0] === 186 && bytes[31] === 173; });",
+        )
+        .unwrap();
+    let window = realm
+        .registered_global_value("window")
+        .and_then(|value| match value {
+            Value::Object(window) => Some(window),
+            _ => None,
+        })
+        .unwrap();
+    webapis::run_window_microtasks(&window).unwrap();
+    assert_eq!(realm.evaluate_script("digestOk"), Ok(Value::Boolean(true)));
+}

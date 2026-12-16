@@ -217,14 +217,7 @@ impl BrowserFetchProfile {
 }
 
 impl Default for BrowserFetchProfile {
-    /// Returns the browser's Chrome-compatible identity
-    /// ([`common::USER_AGENT`]) and the user's language preference from the
-    /// environment ([`common::locale::user_accept_language`]).
-    ///
-    /// The identity must be the full Chrome-compatible string: these
-    /// generated headers replace the transport's default `User-Agent`, and a
-    /// bare product token such as `byui-browser/0.1` makes sites like Google
-    /// serve their legacy "basic HTML" pages.
+    /// Returns the browser's default identity and English language preferences.
     fn default() -> Self {
         Self::new(common::USER_AGENT).with_accept_language(common::locale::user_accept_language())
     }
@@ -390,7 +383,9 @@ impl BrowserFetchCapabilities {
         let target = Origin::new(url.scheme(), url.host_str()?, url.port());
         let initiator = Origin::new(client.scheme(), client.host_str()?, client.port());
         let policy = self.permission_policy.read().ok()?;
-        let granted = |origin: &Origin| crate::cookies_allowed(&policy, origin);
+        let granted = |origin: &Origin| {
+            policy.cookie_state(origin) == security::permissions::PermissionState::Granted
+        };
         // Navigation is authorized by the destination's preference. Embedded
         // requests also need the initiating document's permission.
         let navigation = request.is_document_navigation();
@@ -490,17 +485,10 @@ impl RequestPolicyService for BrowserFetchCapabilities {
         request: &Request,
         target: &Url,
     ) -> Result<net::Headers, RequestError> {
-        // Chrome-equivalent request identity: User-Agent and Accept-Language
-        // from the profile, then the low-entropy client hints, navigation
-        // upgrade signal, and Fetch Metadata that net computes per hop.
-        let mut headers = net::Headers::generated_request_headers();
+        let mut headers = net::fetch_metadata::request_headers(request, target)?;
         headers.set_str("user-agent", &self.profile.user_agent)?;
         if let Some(accept_language) = &self.profile.accept_language {
             headers.set_str("accept-language", accept_language)?;
-        }
-        let metadata = net::fetch_metadata::request_headers(request, target)?;
-        for (name, value) in metadata.iter() {
-            headers.set_str(name.as_str(), &value)?;
         }
         Ok(headers)
     }
@@ -883,7 +871,6 @@ mod tests {
         );
         runtime.revoke_permission(&site, PermissionKind::Cookies);
         assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
-        // Without a recorded decision, cookies are allowed again.
         runtime.reset_permission(&site, PermissionKind::Cookies);
         assert_eq!(
             capabilities.cookie_header(&request).unwrap().as_deref(),
@@ -892,42 +879,19 @@ mod tests {
     }
 
     #[test]
-    fn first_party_cookies_are_allowed_until_denied() {
-        let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
-        let capabilities =
-            BrowserFetchCapabilities::new("test").with_permission_policy(policy.clone());
-        let mut request = Request::get("https://site.test/data");
-        request.set_environment(
-            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
-        );
-        capabilities
-            .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=one")])
-            .unwrap();
-        assert_eq!(
-            capabilities.cookie_header(&request).unwrap().as_deref(),
-            Some("sid=one")
-        );
-        policy.write().unwrap().deny(
-            security::Origin::new("https", "site.test", None),
-            PermissionKind::Cookies,
-        );
-        assert_eq!(capabilities.cookie_header(&request).unwrap(), None);
-    }
-
-    #[test]
     fn cookies_require_the_initiating_origin_permission() {
         let policy = Arc::new(RwLock::new(PermissionPolicy::new()));
         let capabilities =
             BrowserFetchCapabilities::new("test").with_permission_policy(policy.clone());
         let site = security::Origin::new("https", "site.test", None);
-        let mut request = Request::get("https://site.test/data");
-        request.set_environment(
-            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
-        );
         policy
             .write()
             .unwrap()
             .deny(site.clone(), PermissionKind::Cookies);
+        let mut request = Request::get("https://site.test/data");
+        request.set_environment(
+            FetchEnvironment::from_url(Url::parse("https://site.test/").unwrap()).unwrap(),
+        );
         capabilities
             .store_set_cookie(&request, &[net::HeaderValue::from_static("sid=one")])
             .unwrap();

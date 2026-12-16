@@ -16,6 +16,7 @@ pub mod runtime;
 mod stack;
 pub mod vm;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -25,6 +26,20 @@ pub use runtime::{
     HostPropertySetter, HostSetter, MAX_ARRAY_LENGTH, Object, WeakObject,
 };
 pub use vm::Vm;
+
+thread_local! {
+    static REENTRANT_EVALUATION_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+const REENTRANT_EVALUATION_LIMIT: usize = 8;
+
+struct ReentrantEvaluationGuard;
+
+impl Drop for ReentrantEvaluationGuard {
+    fn drop(&mut self) {
+        REENTRANT_EVALUATION_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 
 /// A JavaScript value produced by evaluation or passed to host functions.
 ///
@@ -747,6 +762,19 @@ impl ScriptEvaluator {
         source: &str,
         name: Option<&str>,
     ) -> JsResult<Value> {
+        let depth = REENTRANT_EVALUATION_DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            depth.set(next);
+            next
+        });
+        let _guard = ReentrantEvaluationGuard;
+        if depth >= REENTRANT_EVALUATION_LIMIT {
+            return Err(JsError::with_context(
+                JsErrorCategory::Limit,
+                "Maximum call stack size exceeded",
+                "re-entrant script evaluation depth",
+            ));
+        }
         let result = parse(source)
             .map_err(|error| syntax_error(&error, name))
             .and_then(|program| {
@@ -795,6 +823,19 @@ impl ScriptEvaluator {
         this_value: Value,
         arguments: &[Value],
     ) -> JsResult<Value> {
+        let depth = REENTRANT_EVALUATION_DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            depth.set(next);
+            next
+        });
+        let _guard = ReentrantEvaluationGuard;
+        if depth >= REENTRANT_EVALUATION_LIMIT {
+            return Err(JsError::with_context(
+                JsErrorCategory::Limit,
+                "Maximum call stack size exceeded",
+                "re-entrant callback depth",
+            ));
+        }
         if function.is_bytecode_function() {
             Vm::call_function_with_globals(
                 function.clone(),

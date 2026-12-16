@@ -124,6 +124,12 @@ fn split_includes_captures_respects_limits_and_handles_empty_matches() {
     );
     boolean(r"var r = /,/gy; r.lastIndex = 99; 'a,b'.split(r).length === 2 && r.lastIndex === 99");
     boolean(r"'a'.split(/(z)?/)[0] === 'a'");
+    boolean(
+        r#"'abbc'.split(/(b)*/)[1] === 'b' && 'test'.split(/(?:)/, -1).length === 4 && 'ab'.split(/(?:ab)*/).length === 2 && '.'.split(/(.?)(.?)/).length === 4 && '.'.split(/()()/).length === 1 && ''.split(/.?/).length === 0"#,
+    );
+    boolean(
+        r#"var r = /./; r.exec = function() { var a = []; a.groups = { a: '7' }; return a; }; '7' === ''.replace(r, '$<a>')"#,
+    );
 }
 
 #[test]

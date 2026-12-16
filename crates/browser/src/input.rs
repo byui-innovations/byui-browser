@@ -360,10 +360,19 @@ impl PageSession {
                     return Ok(true);
                 }
                 return match &text_control {
-                    Some(state) if state.multiline => editing::edit_focused_text_control(
-                        &self.document,
-                        TextEdit::InsertLineBreak,
-                    ),
+                    Some(state)
+                        if state.multiline
+                            && !editing::is_single_row_textarea(&self.document, state.node) =>
+                    {
+                        editing::edit_focused_text_control(
+                            &self.document,
+                            TextEdit::InsertLineBreak,
+                        )
+                    }
+                    Some(state) if state.multiline => {
+                        editing::submit_implicitly(&self.document, state.node)?;
+                        Ok(true)
+                    }
                     Some(_) => {
                         editing::submit_implicitly(&self.document, node)?;
                         Ok(true)

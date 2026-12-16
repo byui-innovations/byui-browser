@@ -303,7 +303,7 @@ impl HeadlessBrowser {
             }
             opened = Some(url.clone());
             match self.take_pending() {
-                Some((next, _)) if !same_document(&url, &next) => {
+                Some((next, behavior)) if !stays_in_document(&url, &next, behavior) => {
                     log::debug!("page script navigated from {url} to {next}");
                     initiating_document = Url::parse(&url).ok();
                     address = next.to_string();
@@ -353,7 +353,7 @@ impl HeadlessBrowser {
     fn follow_pending(&mut self) -> Option<BackendResult<PageSummary>> {
         let (url, behavior) = self.take_pending()?;
         let current = self.current_url().unwrap_or_default();
-        if same_document(&current, &url) && behavior != NavigationBehavior::Reload {
+        if stays_in_document(&current, &url, behavior) {
             let url = url.to_string();
             self.record(HistoryUpdate::Push, &url);
             return None;
@@ -389,10 +389,13 @@ impl HeadlessBrowser {
     }
 }
 
-/// Whether `next` differs from `current` only in its fragment; see
-/// [`crate::dom::same_document`].
-fn same_document(current: &str, next: &Url) -> bool {
-    crate::dom::same_document(current, next.as_str())
+/// Whether a script navigation only moves to a fragment of the loaded
+/// document. Going to the identical URL without a fragment, as a challenge
+/// page does with `location.replace(location.href)`, loads it again.
+fn stays_in_document(current: &str, next: &Url, behavior: NavigationBehavior) -> bool {
+    behavior != NavigationBehavior::Reload
+        && next.fragment().is_some()
+        && crate::dom::same_document(current, next.as_str())
 }
 
 impl BrowserBackend for HeadlessBrowser {
@@ -544,7 +547,7 @@ impl BrowserBackend for HeadlessBrowser {
             if let Some(href) = crate::dom::enclosing_link(&document, node, current.as_deref()) {
                 let next = Url::parse(&href).ok();
                 if let (Some(current), Some(next)) = (&current, &next)
-                    && same_document(current, next)
+                    && stays_in_document(current, next, NavigationBehavior::Auto)
                 {
                     self.record(HistoryUpdate::Push, next.as_str());
                     return Ok(ClickOutcome::Handled { default_allowed });
@@ -560,5 +563,28 @@ impl BrowserBackend for HeadlessBrowser {
     fn console(&mut self, clear: bool) -> Vec<ConsoleEntry> {
         self.catch_up();
         self.console.snapshot(clear)
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn only_fragment_navigations_stay_in_the_document() {
+        let auto = NavigationBehavior::Replace;
+        let page = "https://a.test/search?q=x";
+        let url = |text| Url::parse(text).unwrap();
+        assert!(stays_in_document(
+            page,
+            &url("https://a.test/search?q=x#top"),
+            auto
+        ));
+        assert!(!stays_in_document(page, &url(page), auto));
+        assert!(!stays_in_document(
+            page,
+            &url("https://a.test/search?q=x#top"),
+            NavigationBehavior::Reload
+        ));
     }
 }

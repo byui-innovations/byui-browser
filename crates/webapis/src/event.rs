@@ -1,5 +1,6 @@
 //! DOM event construction, listener registration, and dispatch.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -8,6 +9,35 @@ use js::{JsError, JsResult, Object, ScriptEvaluator, Value};
 
 use crate::document::Document;
 use crate::element::{Element, element_object};
+
+/// Prevents a page that synchronously redispatches events from exhausting the
+/// native stack of the page-events thread.
+const MAX_EVENT_DISPATCH_DEPTH: usize = 256;
+
+thread_local! {
+    static EVENT_DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct EventDispatchGuard;
+
+impl EventDispatchGuard {
+    fn enter() -> JsResult<Self> {
+        EVENT_DISPATCH_DEPTH.with(|depth| {
+            let next = depth.get().saturating_add(1);
+            if next > MAX_EVENT_DISPATCH_DEPTH {
+                return Err(JsError::new("event dispatch recursion limit exceeded"));
+            }
+            depth.set(next);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for EventDispatchGuard {
+    fn drop(&mut self) {
+        EVENT_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 #[derive(Debug, Clone)]
 struct EventListener {
@@ -631,6 +661,7 @@ pub(crate) fn dispatch_event_target_with_target(
     event_target_value: Value,
     arguments: &[Value],
 ) -> JsResult<Value> {
+    let _dispatch_guard = EventDispatchGuard::enter()?;
     let [Value::Object(event)] = arguments else {
         return Err(JsError::new("dispatchEvent() expects one Event object"));
     };
@@ -781,6 +812,7 @@ pub(crate) fn dispatch_event_at(
     target_object: &Object,
     arguments: &[Value],
 ) -> JsResult<Value> {
+    let _dispatch_guard = EventDispatchGuard::enter()?;
     let [Value::Object(event)] = arguments else {
         log::debug!("dispatchEvent() called without an Event object");
         return Err(JsError::new(
@@ -1384,6 +1416,25 @@ mod tests {
             Ok(Value::Boolean(false))
         );
         remove_event_listener(&document, &[Value::String("ready".into()), callback]).unwrap();
+    }
+
+    #[test]
+    fn recursive_event_dispatch_stops_before_native_stack_exhaustion() {
+        let mut realm = Realm::new();
+        register_document(&mut realm, Document::new()).unwrap();
+        let result = realm
+            .evaluate_script(
+                "var count = 0\n\
+                 function loop() { count = count + 1; document.dispatchEvent(Event('loop')) }\n\
+                 document.addEventListener('loop', loop)\n\
+                 document.dispatchEvent(Event('loop'))\n\
+                 count",
+            )
+            .unwrap();
+        let Value::Number(count) = result else {
+            panic!("recursive event dispatch did not return a numeric count");
+        };
+        assert!(count > 0.0 && count < MAX_EVENT_DISPATCH_DEPTH as f64);
     }
 
     #[test]

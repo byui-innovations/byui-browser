@@ -145,6 +145,9 @@ struct AddressPress {
 /// are captured here.
 #[derive(Clone, Copy, Debug)]
 pub struct Platform {
+    /// URL to load when the first window is ready. Platforms can use the
+    /// built-in welcome page or provide an application-specific start page.
+    pub initial_url: &'static str,
     /// Adjusts the default window attributes before the window is created,
     /// for example to make the titlebar transparent so the toolbar extends
     /// under it. The title and sizes are already set when this runs.
@@ -603,6 +606,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
+        self.sync_active_tab();
         self.ensure_welcome_loaded();
         // A fresh tab is for typing an address, as in other browsers.
         self.begin_address_edit();
@@ -621,6 +625,7 @@ impl App {
             self.alerts.set_proxy(proxy);
         }
         self.reset_tab_interaction();
+        self.sync_active_tab();
         self.tab.address = url.to_owned();
         self.tab.address_before_edit = self.tab.address.clone();
         self.tab.title = url.to_owned();
@@ -694,6 +699,7 @@ impl App {
         self.inactive.insert(old.id, old);
         self.reset_tab_interaction();
         self.resize_elements();
+        self.sync_active_tab();
     }
 
     /// Closes tab `id`. Closing the only remaining tab quits the application
@@ -720,6 +726,7 @@ impl App {
             let next = self.tabs.active().expect("another tab remains open");
             self.tab = self.inactive.remove(&next).expect("neighbor tab state");
             self.reset_tab_interaction();
+            self.sync_active_tab();
             self.ensure_welcome_loaded();
             self.resize_elements();
         } else {
@@ -729,6 +736,8 @@ impl App {
             self.redraw();
         }
     }
+
+    fn sync_active_tab(&mut self) {}
 
     /// Handles tab shortcuts with Control (or Command on macOS) held and no
     /// Shift or Alt: `T` opens a tab, `W` closes the active tab, `1`–`8`
@@ -1706,6 +1715,20 @@ impl App {
             && let Some(previous) = self.tab.history_rollback.take()
         {
             self.tab.browser_state = previous;
+        }
+
+        // Page-driven navigation uses this path, while address-bar submission
+        // handles the same built-in page inline. Keep both entry points on the
+        // provider path so a callback or page script cannot accidentally send
+        // an internal byui URL through the network fetcher.
+        if address == "byui://welcome" {
+            self.tab.navigation_id += 1;
+            let loading = self.begin_loading();
+            self.finish_loading(loading);
+            self.tab.navigation_loading = None;
+            self.page_loaded_with_behavior(address, browser::welcome_page(), behavior);
+            self.redraw();
+            return;
         }
         self.tab.navigation_id += 1;
         let id = self.tab.navigation_id;
@@ -4242,11 +4265,18 @@ impl App {
         let card =
             toolbar::page_rect_with_find(size.width, size.height, scale, self.tab.find.is_some())?;
         let page_scale = scale * self.tab.page_zoom;
-        layout.hit_test(
+        let point = (
             ((x * scale - card.x as f64) / page_scale) as f32,
             ((y * scale - card.y as f64) / page_scale) as f32,
-            self.tab.scroll_y,
-        )
+        );
+        let hit = layout.hit_test(point.0, point.1, self.tab.scroll_y);
+        if hit.is_some_and(|node| layout.is_focusable(node)) {
+            hit
+        } else {
+            layout
+                .focusable_hit_test(point.0, point.1, self.tab.scroll_y)
+                .or(hit)
+        }
     }
 
     /// Whether `(x, y)` is over the document rather than the toolbar.
@@ -4285,7 +4315,10 @@ impl ApplicationHandler<UserEvent> for App {
                 Window::default_attributes()
                     .with_title("BYUI Browser")
                     .with_inner_size(LogicalSize::new(1120.0, 720.0))
-                    .with_min_inner_size(LogicalSize::new(420.0, 280.0)),
+                    .with_min_inner_size(LogicalSize::new(420.0, 280.0))
+                    // Keep the first native window visible even when the
+                    // shell is launched from a background terminal/task.
+                    .with_visible(true),
             );
             let window = Rc::new(
                 event_loop
@@ -4296,6 +4329,9 @@ impl ApplicationHandler<UserEvent> for App {
                     }),
             );
             (self.platform.window_created)(&window);
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
             log::info!(
                 "window created: {}x{} physical pixels, scale factor {}",
                 window.inner_size().width,
@@ -4315,8 +4351,18 @@ impl ApplicationHandler<UserEvent> for App {
             self.font = toolbar::load_ui_font((self.platform.ui_font_files)());
             self.source_font = crate::page_source::load_font();
             let theme = window.theme();
-            self.window = Some(window);
+            self.window = Some(window.clone());
             self.set_system_appearance(theme);
+            if self.platform.initial_url != "byui://welcome" {
+                let initial_url = self.platform.initial_url;
+                self.start_navigation(initial_url);
+            } else {
+                // Materialize the built-in home page during startup. This
+                // keeps the first tab usable immediately, while address-bar
+                // navigation can replace it with any external website.
+                self.ensure_welcome_loaded();
+            }
+            self.redraw();
         }
     }
 
@@ -5156,6 +5202,7 @@ mod tests {
     fn app() -> App {
         App::with_runtime(
             Platform {
+                initial_url: "byui://welcome",
                 configure_window: |attributes| attributes,
                 window_created: |_| {},
                 window_changed: |_| false,
@@ -6819,6 +6866,7 @@ mod tab_tests {
     fn app_with_appearance_path(path: Option<PathBuf>) -> App {
         App::with_runtime(
             Platform {
+                initial_url: "byui://welcome",
                 configure_window: |attributes| attributes,
                 window_created: |_| {},
                 window_changed: |_| false,

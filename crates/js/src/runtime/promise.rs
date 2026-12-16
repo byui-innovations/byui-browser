@@ -355,9 +355,21 @@ fn install_prototype(prototype: &Object) {
         "finally",
         1,
         Arc::new(|args| {
-            let promise = this_promise("finally")?;
+            let this = host_this();
+            let native_promise = match &this {
+                Value::Object(object) if data(&this).is_some() => Some(object.clone()),
+                _ => None,
+            };
             let Some(callback) = function_argument(args, 0) else {
-                return Ok(Value::Object(then(&promise, None, None)));
+                if let Some(promise) = native_promise {
+                    return Ok(Value::Object(then(&promise, None, None)));
+                }
+                let then_method = get_value_property(&this, "then")?;
+                return call_function_value(
+                    &then_method,
+                    this,
+                    &[Value::Undefined, Value::Undefined],
+                );
             };
             let on_fulfilled = {
                 let callback = callback.clone();
@@ -382,11 +394,41 @@ fn install_prototype(prototype: &Object) {
                     None,
                 )))
             });
-            Ok(Value::Object(then(
-                &promise,
-                Some(on_fulfilled),
-                Some(on_rejected),
-            )))
+            if let Some(promise) = native_promise {
+                Ok(Value::Object(then(
+                    &promise,
+                    Some(on_fulfilled),
+                    Some(on_rejected),
+                )))
+            } else {
+                let then_method = get_value_property(&this, "then")?;
+                let result = new_promise();
+                let (resolve, _reject) = resolving_functions(&result);
+                let fulfill = {
+                    let on_fulfilled = on_fulfilled.clone();
+                    let resolve = resolve.clone();
+                    host("finallyFulfill", move |args| {
+                        let chained = call_function(&on_fulfilled, Value::Undefined, args)?;
+                        call_function(&resolve, Value::Undefined, &[chained])?;
+                        Ok(Value::Undefined)
+                    })
+                };
+                let reject_handler = {
+                    let on_rejected = on_rejected.clone();
+                    let resolve = resolve.clone();
+                    host("finallyReject", move |args| {
+                        let chained = call_function(&on_rejected, Value::Undefined, args)?;
+                        call_function(&resolve, Value::Undefined, &[chained])?;
+                        Ok(Value::Undefined)
+                    })
+                };
+                call_function_value(
+                    &then_method,
+                    this,
+                    &[Value::Function(fulfill), Value::Function(reject_handler)],
+                )?;
+                Ok(Value::Object(result))
+            }
         }),
     );
 }

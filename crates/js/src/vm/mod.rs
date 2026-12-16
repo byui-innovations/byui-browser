@@ -59,6 +59,21 @@ thread_local! {
     /// callbacks.
     static PROGRAM_SCOPE: std::cell::RefCell<Option<Vec<Slot>>> =
         const { std::cell::RefCell::new(None) };
+    static NESTED_VM_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The limits of the outermost active script, inherited by host-triggered
+    /// nested VMs so callbacks cannot silently reset a page's budget.
+    static ACTIVE_EXECUTION_LIMITS: std::cell::Cell<Option<ExecutionLimits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+const NESTED_VM_CALL_LIMIT: usize = 256;
+
+struct ExecutionLimitsGuard(Option<ExecutionLimits>);
+
+impl Drop for ExecutionLimitsGuard {
+    fn drop(&mut self) {
+        ACTIVE_EXECUTION_LIMITS.with(|limits| limits.set(self.0));
+    }
 }
 
 /// An active exception handler registered by [`Instruction::EnterTry`].
@@ -215,6 +230,26 @@ impl Vm {
         arguments: &[Value],
         globals: Option<crate::runtime::GlobalState>,
     ) -> JsResult<Value> {
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                NESTED_VM_CALL_DEPTH.with(|depth| depth.set(depth.get() - 1));
+            }
+        }
+        let nested_depth = NESTED_VM_CALL_DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            depth.set(next);
+            next
+        });
+        let _guard = DepthGuard;
+        if nested_depth >= NESTED_VM_CALL_LIMIT {
+            return Err(JsError::with_context(
+                JsErrorCategory::Limit,
+                "Maximum call stack size exceeded",
+                "nested bytecode VM call depth",
+            ));
+        }
+
         let argument_count = u16::try_from(arguments.len())
             .map_err(|_| JsError::runtime("too many function arguments"))?;
         let mut constants = Vec::with_capacity(arguments.len() + 2);
@@ -240,14 +275,14 @@ impl Vm {
             source: None,
         };
         let mut vm = Self::new();
+        let limits = ACTIVE_EXECUTION_LIMITS
+            .with(|limits| limits.get())
+            .unwrap_or_default();
         match globals.or_else(crate::runtime::intrinsics::current_globals) {
-            Some(globals) => vm.execute_with_globals_and_this(
-                &chunk,
-                ExecutionLimits::default(),
-                globals,
-                Value::Undefined,
-            ),
-            None => vm.execute(&chunk),
+            Some(globals) => {
+                vm.execute_with_globals_and_this(&chunk, limits, globals, Value::Undefined)
+            }
+            None => vm.execute_with_limits(&chunk, limits),
         }
     }
 
@@ -288,6 +323,12 @@ impl Vm {
         globals: Option<crate::runtime::GlobalState>,
         this_value: Value,
     ) -> JsResult<Value> {
+        let previous_limits = ACTIVE_EXECUTION_LIMITS.with(|active| {
+            let previous = active.get();
+            active.set(Some(limits));
+            previous
+        });
+        let _limits_guard = ExecutionLimitsGuard(previous_limits);
         log::debug!(
             "executing chunk ({} instructions, {} functions)",
             chunk.code.len(),
@@ -352,7 +393,7 @@ impl Vm {
         let result = self.run(start);
         match &result {
             Ok(_) => log::debug!("chunk finished with {} steps left", self.steps_remaining),
-            Err(error) => log::debug!("chunk failed ({:?}): {}", error.category, error.message),
+            Err(error) => log::debug!("chunk failed ({:?}): {}", error.category, error.describe()),
         }
         // Drop references to script values held by an abandoned run.
         self.stack.clear();

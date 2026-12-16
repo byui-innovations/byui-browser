@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use browser::{BrowserRuntime, KeyInput, KeyModifiers, Page, PageResources, PageSession};
 use js::Value;
-use webapis::{AlertSink, ConsoleSink, NavigationBehavior};
+use webapis::{AlertSink, ConsoleSink, DocumentReadyState, NavigationBehavior};
 
 struct Quiet;
 
@@ -95,6 +95,25 @@ fn google_page() -> Page {
     page
 }
 
+/// Google currently renders its search box as a one-row `<textarea>` and
+/// submits it from a bubbling keydown listener. Keep this fixture separate
+/// from the legacy `<input>` form above so a change to textarea editing cannot
+/// silently break the live Google homepage.
+fn modern_google_page() -> Page {
+    page(
+        "https://www.google.com/",
+        "<form action='/search' method='get'><textarea id='q' name='q' rows='1'></textarea></form>",
+        "var form = document.querySelector('form');\
+         form.addEventListener('keydown', function (event) {\
+             if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {\
+                 event.preventDefault();\
+                 form.submit();\
+             }\
+         });\
+         document.getElementById('q').focus();",
+    )
+}
+
 #[test]
 fn typing_rust_and_pressing_enter_submits_the_google_form() {
     let (session, navigations) = open(&google_page());
@@ -116,6 +135,43 @@ fn typing_rust_and_pressing_enter_submits_the_google_form() {
             "https://www.google.com/search?ie=ISO-8859-1&hl=en&source=hp&biw=&bih=&q=rust\
              &btnG=Google+Search&iflsig=AHSINF&gbv=1"
                 .to_owned(),
+            NavigationBehavior::Auto
+        )]
+    );
+}
+
+#[test]
+fn modern_google_textarea_search_submits_on_enter() {
+    let (session, navigations) = open(&modern_google_page());
+    assert_eq!(
+        session.focused_text_control().map(|state| state.multiline),
+        Some(false)
+    );
+    session.type_text("rust").unwrap();
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [(
+            "https://www.google.com/search?q=rust".to_owned(),
+            NavigationBehavior::Auto
+        )]
+    );
+}
+
+#[test]
+fn one_row_google_textarea_still_submits_if_page_script_did_not_load() {
+    let page = page(
+        "https://www.google.com/",
+        "<form action='/search' method='get'><textarea name='q' rows='1'></textarea></form>",
+        "document.querySelector('textarea').focus();",
+    );
+    let (session, navigations) = open(&page);
+    session.type_text("rust").unwrap();
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [(
+            "https://www.google.com/search?q=rust".to_owned(),
             NavigationBehavior::Auto
         )]
     );
@@ -149,6 +205,80 @@ fn clicking_the_second_submit_button_sends_its_name() {
     let url = navigations.lock().unwrap()[0].0.clone();
     assert!(url.contains("&q=rust&btnI=I%27m+Feeling+Lucky&"), "{url}");
     assert!(!url.contains("btnG"), "{url}");
+}
+
+#[test]
+fn canvas_okta_login_shell_renders_and_submits() {
+    let html = r#"<main id="app" aria-busy="true">
+        <section id="login" hidden>
+            <h1>Sign in</h1>
+            <form id="login-form" action="/login/continue" method="get">
+                <label for="username">Username</label>
+                <input id="username" name="username" autocomplete="username">
+                <button id="continue" type="submit">Continue</button>
+            </form>
+        </section>
+    </main>"#;
+    let script = "var app = document.getElementById('app'); \
+        var login = document.getElementById('login'); \
+        login.hidden = false; app.setAttribute('aria-busy', 'false'); \
+        document.getElementById('username').focus();";
+    let (session, navigations) = open(&page("https://id.example.test/login", html, script));
+
+    assert_eq!(session.ready_state(), DocumentReadyState::Complete);
+    assert_eq!(
+        eval(&session, "document.getElementById('login').hidden"),
+        Value::Boolean(false)
+    );
+    assert_eq!(
+        eval(
+            &session,
+            "document.getElementById('app').getAttribute('aria-busy')"
+        ),
+        Value::String("false".into())
+    );
+    assert_eq!(
+        session.focused_text_control().map(|state| state.node),
+        Some(node(&session, "username"))
+    );
+
+    session.type_text("student@example.test").unwrap();
+    session
+        .dispatch_click_at(node(&session, "continue"))
+        .expect("login form should accept a submit click");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [(
+            "https://id.example.test/login/continue?username=student%40example.test".to_owned(),
+            NavigationBehavior::Auto,
+        )]
+    );
+}
+
+#[test]
+fn oversized_parser_script_cannot_block_the_login_shell_forever() {
+    let source = format!(
+        "/*{}*/ while (true) {{}}",
+        "compatibility-bundle ".repeat(60_000)
+    );
+    let session = open(&page(
+        "https://id.example.test/login",
+        "<main id='login-shell'><h1>Sign in</h1><input id='username'></main>",
+        &source,
+    ))
+    .0;
+
+    assert!(
+        session
+            .live_document()
+            .get_element_by_id("login-shell")
+            .is_some()
+    );
+    assert_eq!(session.initial_script_errors().len(), 1);
+    assert_eq!(
+        session.initial_script_errors()[0].category,
+        js::JsErrorCategory::Limit
+    );
 }
 
 #[test]
@@ -371,6 +501,27 @@ fn textarea_accepts_line_breaks_and_tab_moves_focus() {
     // Clicking the background blurs the control.
     session.focus_at(None).unwrap();
     assert_eq!(session.focused_element(), None);
+}
+
+#[test]
+fn one_line_search_textarea_submits_on_enter() {
+    let html = "<form action='/search'><textarea id='q' name='q' rows='1'></textarea>\
+                <button type='submit'>Search</button></form>";
+    let (session, navigations) = open(&page("https://www.google.com/", html, ""));
+    session.focus_at(Some(node(&session, "q"))).unwrap();
+    session.type_text("rust browser").unwrap();
+    assert_eq!(
+        eval(&session, "document.getElementById('q').value"),
+        Value::String("rust browser".into())
+    );
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [(
+            "https://www.google.com/search?q=rust+browser".to_owned(),
+            NavigationBehavior::Auto
+        )]
+    );
 }
 
 #[test]
