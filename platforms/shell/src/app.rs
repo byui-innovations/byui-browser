@@ -639,6 +639,16 @@ impl App {
             self.tab.selector_state.focused = focus.node;
             self.invalidate_page_style();
         }
+        let value_updated = focus
+            .text
+            .as_ref()
+            .filter(|state| {
+                self.tab
+                    .page_layout
+                    .as_mut()
+                    .is_some_and(|layout| layout.update_text_control_value(state))
+            })
+            .is_some();
         let scroll = match (&focus.text, &self.tab.page_layout) {
             (Some(state), Some(layout)) if !state.multiline => {
                 let previous = self
@@ -659,6 +669,12 @@ impl App {
         }
         if self.tab.page_focus != focus || self.tab.page_layout_stale {
             self.tab.page_focus = focus;
+            self.tab.page = None;
+            self.frame_key = None;
+            self.redraw();
+        } else if value_updated {
+            // The existing layout now contains the new control text; repaint
+            // it without forcing a document-wide relayout.
             self.tab.page = None;
             self.frame_key = None;
             self.redraw();

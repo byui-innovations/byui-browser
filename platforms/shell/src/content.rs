@@ -389,6 +389,58 @@ struct RasterBand {
 }
 
 impl PageLayout {
+    /// Updates the painted text of a text control without rebuilding the page
+    /// layout. User edits do not change surrounding document geometry;
+    /// rebuilding a large page such as Google after every character makes
+    /// typing unusably slow.
+    ///
+    /// Edits containing line breaks still require a full rebuild because they
+    /// can change wrapping. This also covers Google's one-row `<textarea>`
+    /// search box while keeping ordinary typing incremental.
+    pub(crate) fn update_text_control_value(
+        &mut self,
+        state: &browser::TextControlState,
+    ) -> bool {
+        if state.multiline && (state.value.contains('\n') || state.value.contains('\r')) {
+            return false;
+        }
+        let text = if state.password {
+            "•".repeat(state.value.chars().count())
+        } else {
+            state.value.clone()
+        };
+        let mut updated = false;
+        fn update_box(
+            layout: &mut layout::LayoutBox,
+            node: html::NodeID,
+            text: &str,
+            fonts: &FontCollection,
+            updated: &mut bool,
+        ) {
+            for line in &mut layout.lines {
+                for fragment in &mut line.fragments {
+                    if let layout::LineFragment::Text(fragment) = fragment
+                        && fragment.node == node
+                        && fragment.element == Some(node)
+                    {
+                        fragment.text = text.to_owned();
+                        fragment.rect.width =
+                            fonts.font_text_width(fragment.font, text, fragment.font_size);
+                        *updated = true;
+                    }
+                }
+            }
+            for child in &mut layout.children {
+                update_box(child, node, text, fonts, updated);
+            }
+        }
+        update_box(&mut self.tree.root, state.node, &text, &self.fonts, &mut updated);
+        if updated {
+            *self.band.get_mut() = None;
+        }
+        updated
+    }
+
     /// Lays out `page` for a `width` × `height` CSS-pixel viewport at the
     /// start of its animation timeline.
     ///
@@ -2029,6 +2081,18 @@ fn report_focus_change(
     }
 }
 
+/// Text editing does not require a document-wide DOM relay. The shell updates
+/// the existing control layout from `PageFocus`; deferring this relay keeps a
+/// large page's input event loop from serializing every keystroke behind a
+/// full DOM clone and relayout.
+fn is_incremental_text_edit(
+    session: &browser::PageSession,
+    input: &browser::KeyInput,
+) -> bool {
+    session.focused_text_control().is_some()
+        && !matches!(input.key.as_str(), "Enter" | "Tab" | "Escape")
+}
+
 fn run_page_events(
     commands: mpsc::Receiver<PageCommand>,
     script_error: &Mutex<Option<String>>,
@@ -2306,7 +2370,9 @@ fn run_page_events(
                     focus_slot,
                 );
                 let _ = response.send(outcome);
-                report_dom_change(session, &mut shown, watcher.as_ref());
+                if !is_incremental_text_edit(session, &input) {
+                    report_dom_change(session, &mut shown, watcher.as_ref());
+                }
             }
             PageCommand::InsertText(text) => {
                 let Some(session) = &session else {
