@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use getrandom::fill;
-use sha1::Sha1;
 use js::{HostFunction, JsError, JsResult, Object, Realm, Value};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const MAX_RANDOM_VALUES_BYTES: usize = 65_536;

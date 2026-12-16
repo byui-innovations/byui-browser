@@ -177,21 +177,22 @@ pub fn focused_text_control(document: &Arc<Mutex<Document>>) -> Option<TextContr
 /// inserting an invisible newline and making the search appear dead.
 pub fn is_single_row_textarea(document: &Arc<Mutex<Document>>, node: NodeID) -> bool {
     let locked = document.lock().unwrap();
-    let Some(element) = locked.element_snapshot(node) else {
+    let Some(source) = locked.html_document() else {
+        return false;
+    };
+    let Some(html::NodeKind::Element(element)) =
+        source.get_node(node).map(|entry| entry.get_kind())
+    else {
         return false;
     };
     if element.get_name() != "textarea"
         || element
-            .get_attribute("rows")
-            .and_then(|value| value.trim().parse::<usize>().ok())
+            .get_attribute("rows".into())
+            .and_then(|value| value.get_value().parse::<usize>().ok())
             != Some(1)
     {
         return false;
     }
-    let source = match locked.html_document() {
-        Ok(source) => source,
-        Err(_) => return false,
-    };
     let mut parent = source.get_node(node).and_then(|entry| entry.get_parent());
     while let Some(current) = parent {
         if source
@@ -200,7 +201,9 @@ pub fn is_single_row_textarea(document: &Arc<Mutex<Document>>, node: NodeID) -> 
         {
             return true;
         }
-        parent = source.get_node(current).and_then(|entry| entry.get_parent());
+        parent = source
+            .get_node(current)
+            .and_then(|entry| entry.get_parent());
     }
     false
 }

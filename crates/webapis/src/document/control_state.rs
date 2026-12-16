@@ -411,7 +411,10 @@ pub(crate) fn set_script_textarea_value(
     node: NodeID,
     value: String,
 ) -> JsResult<bool> {
-    if document.text_control_kind(node) != Some(TextControlKind::MultiLine) {
+    if !matches!(
+        document.text_control_kind(node),
+        Some(TextControlKind::MultiLine | TextControlKind::SingleLineTextarea)
+    ) {
         return Ok(false);
     }
     document.set_textarea_value(node, value);

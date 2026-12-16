@@ -1,5 +1,5 @@
 use js::{Realm, Value};
-use webapis::{register_window, run_window_microtasks};
+use webapis::register_window;
 
 #[test]
 fn window_crypto_is_stable_and_has_a_global_alias() {

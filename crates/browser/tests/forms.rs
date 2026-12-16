@@ -145,13 +145,16 @@ fn modern_google_textarea_search_submits_on_enter() {
     let (session, navigations) = open(&modern_google_page());
     assert_eq!(
         session.focused_text_control().map(|state| state.multiline),
-        Some(true)
+        Some(false)
     );
     session.type_text("rust").unwrap();
     press(&session, "Enter");
     assert_eq!(
         navigations.lock().unwrap().as_slice(),
-        [("https://www.google.com/search?q=rust".to_owned(), NavigationBehavior::Auto)]
+        [(
+            "https://www.google.com/search?q=rust".to_owned(),
+            NavigationBehavior::Auto
+        )]
     );
 }
 
@@ -167,7 +170,10 @@ fn one_row_google_textarea_still_submits_if_page_script_did_not_load() {
     press(&session, "Enter");
     assert_eq!(
         navigations.lock().unwrap().as_slice(),
-        [("https://www.google.com/search?q=rust".to_owned(), NavigationBehavior::Auto)]
+        [(
+            "https://www.google.com/search?q=rust".to_owned(),
+            NavigationBehavior::Auto
+        )]
     );
 }
 
