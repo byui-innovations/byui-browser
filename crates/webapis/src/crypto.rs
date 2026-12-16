@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use getrandom::fill;
 use js::{HostFunction, JsError, JsResult, Object, Realm, Value};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const MAX_RANDOM_VALUES_BYTES: usize = 65_536;
 
@@ -82,17 +84,55 @@ fn random_bytes_api(arguments: &[Value]) -> JsResult<Value> {
     Ok(Value::Array(array))
 }
 
+fn hash(arguments: &[Value]) -> JsResult<Vec<u8>> {
+    let name = match arguments.first() {
+        Some(Value::String(name)) => name.to_ascii_uppercase(),
+        Some(Value::Object(algorithm)) => match algorithm.get("name") {
+            Some(Value::String(name)) => name.to_ascii_uppercase(),
+            _ => return Err(JsError::new("TypeError: digest algorithm has no name")),
+        },
+        _ => return Err(JsError::new("TypeError: digest requires an algorithm")),
+    };
+    let data = match arguments.get(1) {
+        Some(Value::Object(source)) => source.copy_buffer_source_bytes(),
+        _ => None,
+    }
+    .ok_or_else(|| JsError::new("TypeError: digest data must be an ArrayBuffer or view"))?;
+    match name.as_str() {
+        "SHA-1" => Ok(Sha1::digest(&data).to_vec()),
+        "SHA-256" => Ok(Sha256::digest(&data).to_vec()),
+        "SHA-384" => Ok(Sha384::digest(&data).to_vec()),
+        "SHA-512" => Ok(Sha512::digest(&data).to_vec()),
+        _ => Err(JsError::new(
+            "NotSupportedError: unrecognized digest algorithm",
+        )),
+    }
+}
+
+/// `crypto.subtle.digest(algorithm, data)`: a promise of an `ArrayBuffer`.
+/// Invalid arguments reject the promise rather than throwing.
+fn digest(arguments: &[Value]) -> JsResult<Value> {
+    Ok(match hash(arguments) {
+        Ok(bytes) => {
+            js::runtime::resolved_promise(Value::Object(Object::from_array_buffer_bytes(bytes)))
+        }
+        Err(error) => js::runtime::rejected_promise(Value::String(error.to_string())),
+    })
+}
+
 /// Registers the stable `window.crypto` object and its global alias.
 ///
 /// `getRandomValues()` uses the operating system's cryptographically secure
 /// random source and accepts this engine's ordinary JavaScript arrays because
 /// typed arrays are not implemented yet. The Web Crypto specification requires
 /// an integer typed array; callers should treat ordinary-array support as a
-/// temporary engine limitation. `subtle` is present as a stable empty object,
-/// but its cryptographic operations are not implemented yet.
+/// temporary engine limitation. `subtle.digest()` supports SHA-1,
+/// SHA-256, SHA-384, and SHA-512; failures reject with a string rather than a
+/// `DOMException`. The other `subtle` operations are not implemented yet.
 pub fn register_crypto(realm: &mut Realm, window: &Object) -> JsResult<()> {
     let crypto = Object::new();
     let subtle = Object::new();
+    subtle.set_method("digest", Arc::new(digest));
     crypto.set_read_only("subtle", Value::Object(subtle));
     let get_random_values: HostFunction = Arc::new(get_random_values);
     crypto.set_method("getRandomValues", get_random_values);

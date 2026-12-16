@@ -18,6 +18,8 @@ html = { workspace = true }
 js = { workspace = true }
 net = { workspace = true }
 security = { workspace = true }
+sha1 = "0.10"
+sha2 = "0.10"
 storage = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 

@@ -1,5 +1,5 @@
 use js::{Realm, Value};
-use webapis::register_window;
+use webapis::{register_window, run_window_microtasks};
 
 #[test]
 fn window_crypto_is_stable_and_has_a_global_alias() {
@@ -42,4 +42,25 @@ fn random_uuid_has_version_four_and_rfc_variant_bits() {
     assert_eq!(uuid.len(), 36);
     assert_eq!(uuid.as_bytes()[14], b'4');
     assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+}
+
+#[test]
+fn subtle_digest_resolves_to_the_hash_bytes() {
+    let mut realm = Realm::new();
+    register_window(&mut realm).unwrap();
+    let Some(Value::Object(window)) = realm.registered_global_value("window") else {
+        panic!("window should be registered");
+    };
+    realm
+        .evaluate_script(
+            "var out = ''; crypto.subtle.digest({name: 'sha-256'}, new Uint8Array([97, 98, 99])) \
+             .then(d => { const b = new Uint8Array(d); out = b.length + ':' + b[0] + ':' + b[1]; });",
+        )
+        .unwrap();
+    run_window_microtasks(&window).unwrap();
+    // SHA-256("abc") begins ba 78.
+    assert_eq!(
+        realm.evaluate_script("out"),
+        Ok(Value::String("32:186:120".into()))
+    );
 }

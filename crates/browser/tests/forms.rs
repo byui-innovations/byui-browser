@@ -95,6 +95,25 @@ fn google_page() -> Page {
     page
 }
 
+/// Google currently renders its search box as a one-row `<textarea>` and
+/// submits it from a bubbling keydown listener. Keep this fixture separate
+/// from the legacy `<input>` form above so a change to textarea editing cannot
+/// silently break the live Google homepage.
+fn modern_google_page() -> Page {
+    page(
+        "https://www.google.com/",
+        "<form action='/search' method='get'><textarea id='q' name='q' rows='1'></textarea></form>",
+        "var form = document.querySelector('form');\
+         form.addEventListener('keydown', function (event) {\
+             if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {\
+                 event.preventDefault();\
+                 form.submit();\
+             }\
+         });\
+         document.getElementById('q').focus();",
+    )
+}
+
 #[test]
 fn typing_rust_and_pressing_enter_submits_the_google_form() {
     let (session, navigations) = open(&google_page());
@@ -118,6 +137,37 @@ fn typing_rust_and_pressing_enter_submits_the_google_form() {
                 .to_owned(),
             NavigationBehavior::Auto
         )]
+    );
+}
+
+#[test]
+fn modern_google_textarea_search_submits_on_enter() {
+    let (session, navigations) = open(&modern_google_page());
+    assert_eq!(
+        session.focused_text_control().map(|state| state.multiline),
+        Some(true)
+    );
+    session.type_text("rust").unwrap();
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [("https://www.google.com/search?q=rust".to_owned(), NavigationBehavior::Auto)]
+    );
+}
+
+#[test]
+fn one_row_google_textarea_still_submits_if_page_script_did_not_load() {
+    let page = page(
+        "https://www.google.com/",
+        "<form action='/search' method='get'><textarea name='q' rows='1'></textarea></form>",
+        "document.querySelector('textarea').focus();",
+    );
+    let (session, navigations) = open(&page);
+    session.type_text("rust").unwrap();
+    press(&session, "Enter");
+    assert_eq!(
+        navigations.lock().unwrap().as_slice(),
+        [("https://www.google.com/search?q=rust".to_owned(), NavigationBehavior::Auto)]
     );
 }
 
